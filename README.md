@@ -3,6 +3,11 @@
 从零实现的 1MORE SonoFlow S（型号 HC905S）Android 控制 App，不依赖 1MORE 官方 App、无需联网。
 界面参考官方 1MORE App 设备主页，功能对齐官方 App 与 PairFree（路线 A）的 SonoFlow S 能力。
 
+## 支持范围与下载
+
+- **目前仅支持 1MORE SonoFlow S（型号 HC905S）这一款耳机。** 其他耳机型号的蓝牙控制协议和指令不同，本项目未做适配，无法保证可用；如有需要，请自行借助 AI 进行二次开发与适配（本项目源码和协议实现仅供参考）。
+- 最新 APK 见 [GitHub Releases](https://github.com/bonjourdrs/sonoflow-s-app/releases)，每次更新会同步上传最新 APK。
+
 ## 功能
 
 | 模块 | 说明 |
