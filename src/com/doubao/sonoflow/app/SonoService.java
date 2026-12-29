@@ -8,6 +8,7 @@ import android.app.Service;
 import android.content.ComponentName;
 import android.content.Context;
 import android.content.Intent;
+import android.content.res.Configuration;
 import android.os.Binder;
 import android.os.Build;
 import android.os.IBinder;
@@ -52,6 +53,7 @@ public class SonoService extends Service implements SonoController.Listener {
     private SonoController.Listener activityListener;
     private boolean stopping = false;
     private String lastVisualSig = "";
+    private int lastNightMode = -1;
     private int pendingListen = -1;
     private int pendingSpatial = -1;
     private int pendingLdac = -1;
@@ -103,8 +105,32 @@ public class SonoService extends Service implements SonoController.Listener {
     @Override
     public void onCreate() {
         super.onCreate();
+        lastNightMode = getResources().getConfiguration().uiMode & Configuration.UI_MODE_NIGHT_MASK;
         createChannel();
         controller = new SonoController(this, this);
+    }
+
+    @Override
+    public void onConfigurationChanged(Configuration newConfig) {
+        super.onConfigurationChanged(newConfig);
+        // 系统切换明暗模式时，服务常驻期间立即重绘桌面卡片与通知，避免旧配色停留到下次状态变化；
+        // 字体、语言等无关配置变化不触发多余重绘。
+        int nightMode = newConfig.uiMode & Configuration.UI_MODE_NIGHT_MASK;
+        if (nightMode == lastNightMode) return;
+        lastNightMode = nightMode;
+        try {
+            SonoWidgetProvider.updateAll(this);
+        } catch (Exception e) {
+            Log.w(TAG, "update widgets on config change failed", e);
+        }
+        if (stopping) return;
+        try {
+            NotificationManager nm = (NotificationManager) getSystemService(NOTIFICATION_SERVICE);
+            if (nm != null) nm.notify(NOTIF_ID, buildNotification(SonoStateCache.load(this)));
+        } catch (Exception e) {
+            Log.w(TAG, "update notification on config change failed", e);
+        }
+        requestTileUpdates(this);
     }
 
     @Override
@@ -386,7 +412,7 @@ public class SonoService extends Service implements SonoController.Listener {
                 .setOnlyAlertOnce(true)
                 .setShowWhen(false)
                 .setCategory(Notification.CATEGORY_SERVICE)
-                .setColor(0xFFFF6A3D);
+                .setColor(getColor(R.color.accent));
         if (Build.VERSION.SDK_INT >= 31) {
             b.setForegroundServiceBehavior(Notification.FOREGROUND_SERVICE_IMMEDIATE);
         }

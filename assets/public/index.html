@@ -3,8 +3,28 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no, viewport-fit=cover">
-<meta name="color-scheme" content="light">
+<meta name="color-scheme" content="light dark">
 <title>SonoFlow S</title>
+<script>
+(function () {
+  function pick() {
+    try {
+      if (window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches) return 'dark';
+    } catch (e) {}
+    return 'light';
+  }
+  document.documentElement.setAttribute('data-theme', pick());
+  window.sonoApplyTheme = function (t) {
+    document.documentElement.setAttribute('data-theme', t === 'dark' ? 'dark' : 'light');
+  };
+  try {
+    var mq = window.matchMedia('(prefers-color-scheme: dark)');
+    if (mq && mq.addEventListener) {
+      mq.addEventListener('change', function (e) { window.sonoApplyTheme(e.matches ? 'dark' : 'light'); });
+    }
+  } catch (e) {}
+})();
+</script>
 <link rel="stylesheet" href="style.css">
 </head>
 <body>
@@ -121,7 +141,7 @@
         <svg viewBox="0 0 32 32" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linejoin="round">
           <rect x="4" y="13.5" width="15" height="10" rx="2.2"/>
           <path d="M2.5 26.5h18"/>
-          <rect x="18.5" y="5.5" width="9" height="15" rx="2.2" fill="#fff"/>
+          <rect x="18.5" y="5.5" width="9" height="15" rx="2.2" style="fill:var(--card)"/>
         </svg>
       </span>
       <span class="row-label">双设备连接</span>
@@ -253,7 +273,7 @@
         <svg viewBox="0 0 32 32" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linejoin="round">
           <rect x="4" y="13.5" width="15" height="10" rx="2.2"/>
           <path d="M2.5 26.5h18"/>
-          <rect x="18.5" y="5.5" width="9" height="15" rx="2.2" fill="#fff"/>
+          <rect x="18.5" y="5.5" width="9" height="15" rx="2.2" style="fill:var(--card)"/>
         </svg>
       </span>
       <span class="row-label">双设备连接</span>
@@ -332,7 +352,7 @@
     </span>
   </div>
   <div class="card log-card"><pre id="log-pre">（暂无日志）</pre></div>
-  <p class="small-note center" id="build-note">SonoFlow S 控制器 v1.2.0 · 协议参考 1MORE App 2.4.6</p>
+  <p class="small-note center" id="build-note">SonoFlow S 控制器 v1.3.0 · 协议参考 1MORE App 2.4.6</p>
 </section>
 
 <div id="toast"></div>

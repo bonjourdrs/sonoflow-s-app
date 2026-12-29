@@ -570,7 +570,7 @@
   // ---------------- 初始化 ----------------
   function init() {
     if (!B) {
-      document.body.innerHTML = '<div style="padding:40px;font-size:15px;color:#666">SonoBridge 不可用</div>';
+      document.body.innerHTML = '<div style="padding:40px;font-size:15px;color:var(--sub)">SonoBridge 不可用</div>';
       return;
     }
     var ver = bridge('getVersion');

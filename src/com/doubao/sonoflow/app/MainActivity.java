@@ -7,7 +7,7 @@ import android.content.ComponentName;
 import android.content.Intent;
 import android.content.ServiceConnection;
 import android.content.pm.PackageManager;
-import android.graphics.Color;
+import android.content.res.Configuration;
 import android.os.Build;
 import android.os.Bundle;
 import android.os.IBinder;
@@ -69,17 +69,12 @@ public class MainActivity extends Activity implements SonoController.Listener {
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
-        Window window = getWindow();
-        window.setStatusBarColor(Color.parseColor("#F4F4F6"));
-        window.setNavigationBarColor(Color.parseColor("#F4F4F6"));
-        int flags = window.getDecorView().getSystemUiVisibility() | View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR;
-        if (Build.VERSION.SDK_INT >= 26) flags |= View.SYSTEM_UI_FLAG_LIGHT_NAVIGATION_BAR;
-        window.getDecorView().setSystemUiVisibility(flags);
+        applySystemTheme();
 
         bound = bindService(new Intent(this, SonoService.class), serviceConn, BIND_AUTO_CREATE);
 
         webView = new WebView(this);
-        webView.setBackgroundColor(Color.parseColor("#F4F4F6"));
+        webView.setBackgroundColor(getColor(R.color.window_bg));
         webView.setOverScrollMode(View.OVER_SCROLL_NEVER);
         webView.setVerticalScrollBarEnabled(false);
         WebSettings s = webView.getSettings();
@@ -103,6 +98,7 @@ public class MainActivity extends Activity implements SonoController.Listener {
 
             @Override
             public void onPageFinished(WebView view, String url) {
+                applyWebTheme();
                 SonoController c = controller;
                 if (c != null) c.refreshBondedAndNotify();
             }
@@ -122,6 +118,47 @@ public class MainActivity extends Activity implements SonoController.Listener {
 
     SonoController getController() {
         return controller;
+    }
+
+    // ---------- 明暗主题（跟随系统，不重建 Activity） ----------
+
+    private boolean isNightMode() {
+        return (getResources().getConfiguration().uiMode & Configuration.UI_MODE_NIGHT_MASK)
+                == Configuration.UI_MODE_NIGHT_YES;
+    }
+
+    private void applySystemTheme() {
+        boolean night = isNightMode();
+        int bg = getColor(R.color.window_bg);
+        Window window = getWindow();
+        window.setStatusBarColor(bg);
+        window.setNavigationBarColor(bg);
+        View decor = window.getDecorView();
+        int flags = decor.getSystemUiVisibility();
+        if (night) {
+            flags &= ~View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR;
+            flags &= ~View.SYSTEM_UI_FLAG_LIGHT_NAVIGATION_BAR;
+        } else {
+            flags |= View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR;
+            flags |= View.SYSTEM_UI_FLAG_LIGHT_NAVIGATION_BAR;
+        }
+        decor.setSystemUiVisibility(flags);
+        if (webView != null) {
+            webView.setBackgroundColor(bg);
+            applyWebTheme();
+        }
+    }
+
+    private void applyWebTheme() {
+        if (webView == null) return;
+        String theme = isNightMode() ? "dark" : "light";
+        webView.evaluateJavascript("window.sonoApplyTheme&&window.sonoApplyTheme('" + theme + "');", null);
+    }
+
+    @Override
+    public void onConfigurationChanged(Configuration newConfig) {
+        super.onConfigurationChanged(newConfig);
+        applySystemTheme();
     }
 
     // ---------- SonoController.Listener（均在主线程回调） ----------
@@ -287,6 +324,7 @@ public class MainActivity extends Activity implements SonoController.Listener {
     @Override
     protected void onResume() {
         super.onResume();
+        applySystemTheme();
         SonoController c = controller;
         if (c != null) c.onHostResume();
     }

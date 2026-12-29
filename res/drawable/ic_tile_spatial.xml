@@ -4,8 +4,21 @@
     android:height="24dp"
     android:viewportWidth="24"
     android:viewportHeight="24">
+    <group android:rotation="-32" android:pivotX="12" android:pivotY="12">
+        <path
+            android:fillColor="#00000000"
+            android:strokeColor="#FFFFFFFF"
+            android:strokeWidth="1.7"
+            android:pathData="M2.8,12a9.2,4.9 0 1,0 18.4,0a9.2,4.9 0 1,0 -18.4,0" />
+    </group>
+    <group android:rotation="32" android:pivotX="12" android:pivotY="12">
+        <path
+            android:fillColor="#00000000"
+            android:strokeColor="#FFFFFFFF"
+            android:strokeWidth="1.7"
+            android:pathData="M2.8,12a9.2,4.9 0 1,0 18.4,0a9.2,4.9 0 1,0 -18.4,0" />
+    </group>
     <path
         android:fillColor="#FFFFFFFF"
-        android:fillType="evenOdd"
-        android:pathData="M12,3a9,9 0,1 0,0 18a9,9 0,1 0,0 -18zM12,5.5a6.5,6.5 0,1 1,0 13a6.5,6.5 0,1 1,0 -13zM12,9a3,3 0,1 0,0 6a3,3 0,1 0,0 -6z" />
+        android:pathData="M12,10.1a1.9,1.9 0 1,0 0,3.8a1.9,1.9 0 1,0 0,-3.8z" />
 </vector>
