@@ -16,7 +16,7 @@ BT="$SDK/build-tools/$BUILD_TOOLS_VERSION"
 [ -f "$AJAR" ] || die "缺少 Android 平台：$AJAR"
 [ -x "$BT/aapt2" ] || die "缺少 build-tools：$BT"
 
-VERSION="1.3.0"
+VERSION="1.4.0"
 OUT_NAME="SonoFlowS-v${VERSION}.apk"
 KEYSTORE="${SONO_KEYSTORE:-sonoflow.keystore}"
 KEY_ALIAS="${SONO_KEY_ALIAS:-sonoflow}"

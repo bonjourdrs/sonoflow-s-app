@@ -52,6 +52,7 @@ public class MainActivity extends Activity implements SonoController.Listener {
         public void onServiceConnected(ComponentName name, IBinder binder) {
             service = ((SonoService.LocalBinder) binder).getService();
             controller = service.getController();
+            service.setExitRequester(MainActivity.this::exitFromAutoTimeout);
             if (started) {
                 service.setActivityListener(MainActivity.this);
                 if (controller != null) controller.refreshBondedAndNotify();
@@ -118,6 +119,13 @@ public class MainActivity extends Activity implements SonoController.Listener {
 
     SonoController getController() {
         return controller;
+    }
+
+    private void exitFromAutoTimeout() {
+        runOnUiThread(() -> {
+            if (isFinishing() || isDestroyed()) return;
+            finishAndRemoveTask();
+        });
     }
 
     // ---------- 明暗主题（跟随系统，不重建 Activity） ----------
@@ -351,7 +359,10 @@ public class MainActivity extends Activity implements SonoController.Listener {
 
     @Override
     protected void onDestroy() {
-        if (service != null) service.setActivityListener(null);
+        if (service != null) {
+            service.setActivityListener(null);
+            service.setExitRequester(null);
+        }
         if (bound) {
             try {
                 unbindService(serviceConn);

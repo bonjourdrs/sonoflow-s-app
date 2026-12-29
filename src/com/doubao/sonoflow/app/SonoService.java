@@ -11,7 +11,9 @@ import android.content.Intent;
 import android.content.res.Configuration;
 import android.os.Binder;
 import android.os.Build;
+import android.os.Handler;
 import android.os.IBinder;
+import android.os.Looper;
 import android.service.quicksettings.TileService;
 import android.util.Log;
 import android.widget.Toast;
@@ -41,6 +43,7 @@ public class SonoService extends Service implements SonoController.Listener {
     private static final int REQ_NOTIF_LISTEN = 2002;
     private static final int REQ_NOTIF_SPATIAL = 2003;
     private static final int REQ_NOTIF_CONNECT = 2004;
+    private static final long AUTO_EXIT_DELAY_MS = 5 * 60 * 1000L;
 
     class LocalBinder extends Binder {
         SonoService getService() {
@@ -54,6 +57,37 @@ public class SonoService extends Service implements SonoController.Listener {
     private boolean stopping = false;
     private String lastVisualSig = "";
     private int lastNightMode = -1;
+    private final Handler mainHandler = new Handler(Looper.getMainLooper());
+    private Runnable exitRequester;
+    private boolean autoExitArmed = false;
+    private boolean autoExitDeferred = false;
+
+    private final Runnable autoExitRunnable = new Runnable() {
+        @Override
+        public void run() {
+            autoExitArmed = false;
+            if (stopping) return;
+            // 若连接刚建立但状态回调尚未送达，以控制器实时状态为准，避免临界点误退
+            if (controller != null && controller.isConnectedNow()) return;
+            // 正在连接时顺延一个计时周期，避免在连接进行中掐断刚发起的连接；最多顺延一次，防止异常状态导致永不退出
+            if (controller != null && controller.isConnectingNow() && !autoExitDeferred) {
+                autoExitDeferred = true;
+                Log.i(TAG, "auto exit deferred: connection in progress");
+                armAutoExit();
+                return;
+            }
+            Log.i(TAG, "auto exit: headphone not connected for 5 minutes");
+            Runnable r = exitRequester;
+            if (r != null) {
+                try {
+                    r.run();
+                } catch (Exception e) {
+                    Log.w(TAG, "request exit failed", e);
+                }
+            }
+            stopBackground();
+        }
+    };
     private int pendingListen = -1;
     private int pendingSpatial = -1;
     private int pendingLdac = -1;
@@ -108,6 +142,7 @@ public class SonoService extends Service implements SonoController.Listener {
         lastNightMode = getResources().getConfiguration().uiMode & Configuration.UI_MODE_NIGHT_MASK;
         createChannel();
         controller = new SonoController(this, this);
+        armAutoExit();
     }
 
     @Override
@@ -143,12 +178,15 @@ public class SonoService extends Service implements SonoController.Listener {
             stopBackground();
             return START_NOT_STICKY;
         }
+        updateAutoExitForState(parse(controller.buildStateJson()));
         handleAction(action, intent);
         return START_STICKY;
     }
 
     @Override
     public void onDestroy() {
+        cancelAutoExit();
+        exitRequester = null;
         if (controller != null) controller.shutdown();
         super.onDestroy();
     }
@@ -159,6 +197,29 @@ public class SonoService extends Service implements SonoController.Listener {
 
     void setActivityListener(SonoController.Listener listener) {
         activityListener = listener;
+    }
+
+    /** 由 MainActivity 注册：连续 5 分钟未连接耳机时用于关闭界面并移除任务。 */
+    void setExitRequester(Runnable requester) {
+        exitRequester = requester;
+    }
+
+    private void armAutoExit() {
+        if (stopping || autoExitArmed) return;
+        autoExitArmed = true;
+        mainHandler.removeCallbacks(autoExitRunnable);
+        mainHandler.postDelayed(autoExitRunnable, AUTO_EXIT_DELAY_MS);
+    }
+
+    private void cancelAutoExit() {
+        autoExitArmed = false;
+        autoExitDeferred = false;
+        mainHandler.removeCallbacks(autoExitRunnable);
+    }
+
+    private void updateAutoExitForState(JSONObject o) {
+        if (o != null && o.optBoolean("connected", false)) cancelAutoExit();
+        else armAutoExit();
     }
 
     // ---------- 动作分发 ----------
@@ -260,6 +321,7 @@ public class SonoService extends Service implements SonoController.Listener {
     }
 
     private void stopBackground() {
+        cancelAutoExit();
         stopping = true;
         clearPending();
         if (controller != null) controller.disconnectForBackgroundStop();
@@ -302,6 +364,7 @@ public class SonoService extends Service implements SonoController.Listener {
     public void onState(String json) {
         JSONObject o = parse(json);
         if (!stopping) {
+            updateAutoExitForState(o);
             updateVisualsIfChanged(o);
             runPendingIfReady(o);
             if (!o.optBoolean("connected", false) && !o.optBoolean("connecting", false)
