@@ -4,11 +4,19 @@ import android.webkit.JavascriptInterface;
 
 /** WebView 与 SonoController 之间的 JS 桥（方法在 JavaBridge 线程被调用）。 */
 public final class SonoBridge {
-    private static final String EMPTY_STATE = "{\"connected\":false,\"connecting\":false,\"deviceAddress\":\"\","
-            + "\"deviceName\":\"\",\"battery\":-1,\"listenMode\":-1,\"connectionMode\":-1,\"spatial\":-1,"
-            + "\"dual\":-1,\"preset\":-1,\"eq\":null,\"firmware\":\"\",\"lastError\":\"\",\"stage\":\"\","
-            + "\"scanning\":false,\"scanResults\":[],\"bonded\":[],\"logs\":[],\"btEnabled\":true,"
-            + "\"btSupported\":true}";
+    private static final String EMPTY_STATE =
+            "{\"connected\":false,\"connecting\":false,\"deviceAddress\":\"\",\"deviceName\":\"\",\"platform\":\"onemore\",\"brand" +
+            "\":\"1MORE\",\"model\":\"SonoFlow S\",\"ready\":true,\"battery\":-1,\"batteryLeft\":-1,\"batteryRight\":-1,\"battery" +
+            "Case\":-1,\"batteryLeftCharging\":false,\"batteryRightCharging\":false,\"batteryCaseCharging\":false,\"liste" +
+            "nMode\":-1,\"ancLevel\":-1,\"connectionMode\":-1,\"gameMode\":-1,\"hiRes\":-1,\"highQualityAudio\":-1,\"spatial\"" +
+            ":-1,\"spatialMode\":-1,\"dual\":-1,\"preset\":-1,\"personalNoise\":-1,\"wearDetection\":-1,\"finding\":false,\"eq" +
+            "\":null,\"eqPresets\":[],\"peers\":[],\"gestures\":[],\"features\":{\"battery\":{\"style\":\"single\"},\"anc\":{\"leve" +
+            "ls\":false},\"spatial\":{\"supported\":true,\"modes\":false},\"audioQuality\":{\"supported\":true,\"type\":\"ldac\"" +
+            ",\"label\":\"LDAC\",\"conflictsWithSpatial\":true},\"gameMode\":true,\"equalizer\":{\"presets\":true,\"style\":\"gr" +
+            "id\",\"label\":\"风格音效\",\"custom\":true},\"dualDevice\":{\"supported\":true,\"peers\":false},\"gestures\":false,\"fi" +
+            "ndEarbuds\":false,\"personalNoise\":false,\"wearDetection\":false,\"guide\":true},\"heroImage\":\"img/headphon" +
+            "es.png\",\"firmware\":\"\",\"lastError\":\"\",\"stage\":\"\",\"scanning\":false,\"scanResults\":[],\"bonded\":[],\"logs\"" +
+            ":[],\"btEnabled\":true,\"btSupported\":true}";
 
     private final MainActivity activity;
 
@@ -81,9 +89,63 @@ public final class SonoBridge {
     }
 
     @JavascriptInterface
+    public void setAncLevel(int level) {
+        SonoController c = controller();
+        if (c != null) c.setAncLevel(level);
+    }
+
+    @JavascriptInterface
+    public void setGameMode(boolean on) {
+        SonoController c = controller();
+        if (c != null) c.setGameMode(on);
+    }
+
+    @JavascriptInterface
+    public void setHiRes(boolean on) {
+        SonoController c = controller();
+        if (c != null) c.setHiRes(on);
+    }
+
+    @JavascriptInterface
+    public void setHighQualityAudio(boolean on) {
+        SonoController c = controller();
+        if (c != null) c.setHighQualityAudio(on);
+    }
+
+    @JavascriptInterface
     public void setSpatial(boolean on) {
         SonoController c = controller();
         if (c != null) c.setSpatial(on);
+    }
+
+    @JavascriptInterface
+    public void setSpatialMode(int mode) {
+        SonoController c = controller();
+        if (c != null) c.setSpatialMode(mode);
+    }
+
+    @JavascriptInterface
+    public void setPersonalNoise(boolean on) {
+        SonoController c = controller();
+        if (c != null) c.setPersonalNoise(on);
+    }
+
+    @JavascriptInterface
+    public void setWearDetection(boolean on) {
+        SonoController c = controller();
+        if (c != null) c.setWearDetection(on);
+    }
+
+    @JavascriptInterface
+    public void setFindEarbuds(boolean on) {
+        SonoController c = controller();
+        if (c != null) c.setFindEarbuds(on);
+    }
+
+    @JavascriptInterface
+    public void setGesture(int deviceType, int button, int action, int fn) {
+        SonoController c = controller();
+        if (c != null) c.setGesture(deviceType, button, action, fn);
     }
 
     @JavascriptInterface
@@ -128,6 +190,6 @@ public final class SonoBridge {
 
     @JavascriptInterface
     public String getVersion() {
-        return "1.4.0";
+        return "1.5.0";
     }
 }

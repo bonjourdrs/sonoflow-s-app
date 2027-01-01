@@ -22,9 +22,11 @@
             android:id="@+id/widget_model"
             android:layout_width="wrap_content"
             android:layout_height="wrap_content"
+            android:ellipsize="end"
             android:includeFontPadding="false"
             android:maxLines="1"
-            android:text="SonoFlow S"
+            android:maxWidth="72dp"
+            android:text="耳机控制"
             android:textColor="@color/widget_model"
             android:textSize="8sp"
             android:textStyle="bold" />

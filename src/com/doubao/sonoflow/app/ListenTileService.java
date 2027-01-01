@@ -54,9 +54,9 @@ public class ListenTileService extends TileService {
         String label = listenName(listen);
         if (Build.VERSION.SDK_INT >= 29) {
             String sub;
-            if (connected) sub = "SonoFlow · " + label;
-            else if (connecting) sub = "SonoFlow · 连接中";
-            else sub = "SonoFlow · 未连接";
+            if (connected) sub = "耳机 · " + label;
+            else if (connecting) sub = "耳机 · 连接中";
+            else sub = "耳机 · 未连接";
             tile.setSubtitle(sub);
         }
         tile.setLabel(label);

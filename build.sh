@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# SonoFlow S 独立控制 App 构建脚本（aapt2 + javac + d8 + zipalign + apksigner，无 Gradle / 无第三方依赖）
+# 耳机控制（1MORE SonoFlow S / OPPO Enco Air4 Pro）独立 App 构建脚本（aapt2 + javac + d8 + zipalign + apksigner，无 Gradle / 无第三方依赖）
 set -euo pipefail
 cd "$(dirname "$0")"
 die() { echo "ERROR: $*" >&2; exit 1; }
@@ -16,8 +16,8 @@ BT="$SDK/build-tools/$BUILD_TOOLS_VERSION"
 [ -f "$AJAR" ] || die "缺少 Android 平台：$AJAR"
 [ -x "$BT/aapt2" ] || die "缺少 build-tools：$BT"
 
-VERSION="1.4.0"
-OUT_NAME="SonoFlowS-v${VERSION}.apk"
+VERSION="1.5.0"
+OUT_NAME="HeadsetControl-v${VERSION}.apk"
 KEYSTORE="${SONO_KEYSTORE:-sonoflow.keystore}"
 KEY_ALIAS="${SONO_KEY_ALIAS:-sonoflow}"
 export SONO_KEYSTORE_PASS="${SONO_KEYSTORE_PASS:-sonoflow-s-app}"
@@ -59,12 +59,13 @@ echo "[6/6] 自检"
 "$BT/apksigner" verify "$OUT_NAME"
 BADGING="$("$BT/aapt2" dump badging "$OUT_NAME")"
 echo "$BADGING" | grep -q "package: name='com.doubao.sonoflow.app'" || die "包名不正确"
-echo "$BADGING" | grep -q "application-label:'SonoFlow S'" || die "应用名不正确"
+echo "$BADGING" | grep -q "application-label:'耳机控制'" || die "应用名不正确"
 if echo "$BADGING" | grep -q "android.permission.INTERNET"; then die "不应申请 INTERNET 权限"; fi
 echo "$BADGING" | grep -q "android.permission.BLUETOOTH_CONNECT" || die "缺少 BLUETOOTH_CONNECT"
 echo "$BADGING" | grep -q "android.permission.BLUETOOTH_SCAN" || die "缺少 BLUETOOTH_SCAN"
 unzip -Z1 "$OUT_NAME" | grep -q '^assets/public/index.html$' || die "缺少前端首页"
-unzip -Z1 "$OUT_NAME" | grep -q '^assets/public/img/headphones.png$' || die "缺少产品图"
+unzip -Z1 "$OUT_NAME" | grep -q '^assets/public/img/headphones.png$' || die "缺少 1MORE 产品图"
+unzip -Z1 "$OUT_NAME" | grep -q '^assets/public/img/enco_air4_pro.png$' || die "缺少 OPPO 产品图"
 SHA256="$(sha256sum "$OUT_NAME" | awk '{print $1}')"
 SIZE="$(stat -c%s "$OUT_NAME")"
 echo "OK: $(pwd)/$OUT_NAME  (${SIZE} bytes, sha256 ${SHA256})"

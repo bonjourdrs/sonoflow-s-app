@@ -19,10 +19,11 @@
   var customDirty = false;
   var pendingEq = null;
   var pendingEqTimer = null;
-  var soundBuilt = false;
+  var soundBuiltKey = '';
   var eqBuilt = false;
   var toastTimer = null;
   var lastLogText = null;
+  var gestureSheetTarget = null;
 
   function $(id) { return document.getElementById(id); }
 
@@ -61,24 +62,101 @@
     el.innerHTML = html;
   }
 
+  // ---------------- 能力模型（后端 DeviceProfile 输出，前端不再按协议分支） ----------------
+  function features() {
+    return (state && state.features) || {};
+  }
+
+  function featureObj(name) {
+    var f = features();
+    return (f && f[name]) || null;
+  }
+
+  function featureOn(name) {
+    return features()[name] === true;
+  }
+
+  function spatialFeature() { return featureObj('spatial') || {}; }
+  function qualityFeature() { return featureObj('audioQuality') || {}; }
+  function equalizerFeature() { return featureObj('equalizer') || {}; }
+  function batteryFeature() { return featureObj('battery') || {}; }
+  function dualFeature() { return featureObj('dualDevice') || {}; }
+
+  function modelLabel() {
+    if (state && state.model) return state.model;
+    if (state && state.deviceName) return state.deviceName;
+    return '耳机';
+  }
+
   function presetName(p) {
     if (p >= 0 && p < PRESETS.length) return PRESETS[p];
     if (p === 12) return CUSTOM_NAME;
     return '—';
   }
 
+  function masterPresetName(id) {
+    if (!state || !state.eqPresets) return id >= 0 ? ('音效 ' + id) : '—';
+    for (var i = 0; i < state.eqPresets.length; i++) {
+      if (Number(state.eqPresets[i].id) === Number(id)) return state.eqPresets[i].name || ('音效 ' + id);
+    }
+    return id >= 0 ? ('音效 ' + id) : '—';
+  }
+
+  function currentPresetName() {
+    if (!state) return '—';
+    if (equalizerFeature().style === 'master') return masterPresetName(state.preset);
+    return presetName(state.preset);
+  }
+
+  function ancLevelName(level) {
+    if (level === 7) return '智能动态';
+    if (level === 4) return '深度降噪';
+    if (level === 5) return '中度降噪';
+    if (level === 6) return '轻度降噪';
+    return '';
+  }
+
   function listenName(m) {
-    if (m === 0) return '关闭';
-    if (m === 1) return '降噪';
-    if (m === 3) return '通透';
+    var base = '—';
+    if (m === 0) base = '关闭';
+    else if (m === 1) base = '降噪';
+    else if (m === 3) base = '通透';
+    if (m === 1 && state && state.ancLevel >= 0) {
+      var lv = ancLevelName(state.ancLevel);
+      if (lv) base += ' · ' + lv;
+    }
+    return base;
+  }
+
+  function spatialModeName(mode) {
+    if (mode === 0) return '关闭';
+    if (mode === 1) return '固定空间音效';
+    if (mode === 2) return '头部跟踪';
     return '—';
   }
 
-  function connName(c) {
-    if (c === 0) return '标准';
-    if (c === 1) return '游戏模式';
-    if (c === 2) return 'LDAC';
+  function qualityLabel() {
+    return qualityFeature().label || '高清音频';
+  }
+
+  function connectionInfoText(s) {
+    var parts = [];
+    if (featureOn('gameMode')) {
+      parts.push('游戏模式：' + (s.gameMode === 1 ? '开' : (s.gameMode === 0 ? '关' : '—')));
+    }
+    var q = qualityFeature();
+    if (q.supported === true) {
+      parts.push(qualityLabel() + '：' + (s.highQualityAudio === 1 ? '开' : (s.highQualityAudio === 0 ? '关' : '—')));
+    }
+    if (parts.length) return parts.join(' · ');
+    if (s.connectionMode === 0) return '标准';
+    if (s.connectionMode === 1) return '游戏模式';
+    if (s.connectionMode === 2) return qualityLabel();
     return '—';
+  }
+
+  function formatBattery(v) {
+    return (typeof v === 'number' && v >= 0) ? (v + '%') : '--%';
   }
 
   // ---------------- 导航 ----------------
@@ -124,8 +202,12 @@
       initCustomDraft();
     } else if (screen === 'sound') {
       renderSound();
+    } else if (screen === 'spatial') {
+      renderSpatial();
     } else if (screen === 'dual') {
       renderDual();
+    } else if (screen === 'gestures') {
+      renderGestures();
     } else if (screen === 'settings') {
       renderSettings();
     } else if (screen === 'home') {
@@ -133,14 +215,10 @@
     }
   }
 
-  function navigateDevices() {
-    navigate('devices');
-  }
-
   function ensureConnected() {
     if (state && state.connected) return true;
     toast('耳机未连接，请先连接耳机');
-    if (current !== 'devices') navigateDevices();
+    if (current !== 'devices') navigate('devices');
     return false;
   }
 
@@ -152,6 +230,16 @@
     el.setAttribute('aria-checked', on ? 'true' : 'false');
   }
 
+  function setPod(prefix, pct) {
+    var text = $(prefix + '-text');
+    var fill = $(prefix + '-fill');
+    if (text) text.textContent = formatBattery(pct);
+    if (fill) {
+      fill.style.width = (pct >= 0 ? Math.max(4, Math.min(100, pct)) : 0) + '%';
+      fill.style.opacity = pct >= 0 ? '1' : '0';
+    }
+  }
+
   function renderHome() {
     if (!state) return;
     var s = state;
@@ -160,20 +248,36 @@
     chip.classList.remove('ok', 'warn');
     if (s.connected) {
       chip.classList.add('ok');
-      chipText.textContent = '已连接 · ' + (s.deviceName || '1MORE SonoFlow S');
+      chipText.textContent = '已连接 · ' + (s.deviceName || modelLabel());
     } else if (s.connecting) {
       chip.classList.add('warn');
       chipText.textContent = '正在连接…';
     } else {
       chipText.textContent = '未连接 · 点击选择设备';
     }
-    $('hero').classList.toggle('offline', !s.connected);
 
-    var pct = typeof s.battery === 'number' ? s.battery : -1;
-    $('battery-text').textContent = pct >= 0 ? (pct + '%') : '--%';
-    var fill = $('battery-fill');
-    fill.style.width = (pct >= 0 ? Math.max(4, Math.min(100, pct)) : 0) + '%';
-    fill.style.opacity = pct >= 0 ? '1' : '0';
+    $('top-title').textContent = modelLabel();
+    $('hero').classList.toggle('offline', !s.connected);
+    var heroImg = $('hero-img');
+    var heroSrc = s.heroImage || 'img/headphones.png';
+    if (heroImg.getAttribute('src') !== heroSrc) heroImg.setAttribute('src', heroSrc);
+    heroImg.alt = modelLabel();
+    heroImg.classList.toggle('oppo', heroSrc.indexOf('enco') >= 0);
+
+    var batteryComponents = batteryFeature().style === 'components';
+    $('battery-single').hidden = batteryComponents;
+    $('pod-battery').hidden = !batteryComponents;
+    if (batteryComponents) {
+      setPod('pod-left', typeof s.batteryLeft === 'number' ? s.batteryLeft : -1);
+      setPod('pod-right', typeof s.batteryRight === 'number' ? s.batteryRight : -1);
+      setPod('pod-case', typeof s.batteryCase === 'number' ? s.batteryCase : -1);
+    } else {
+      var pct = typeof s.battery === 'number' ? s.battery : -1;
+      $('battery-text').textContent = pct >= 0 ? (pct + '%') : '--%';
+      var fill = $('battery-fill');
+      fill.style.width = (pct >= 0 ? Math.max(4, Math.min(100, pct)) : 0) + '%';
+      fill.style.opacity = pct >= 0 ? '1' : '0';
+    }
 
     var segItems = document.querySelectorAll('#segment .seg-item');
     for (var i = 0; i < segItems.length; i++) {
@@ -182,12 +286,86 @@
     }
     $('segment').classList.toggle('dim', !s.connected);
 
-    // 只在“未连接”或“明确互斥”时禁用；状态未知（-1，可能未及回读）不锁定，允许用户直接下发尝试
-    setSwitch($('sw-spatial'), s.spatial === 1, !s.connected || s.connectionMode === 2);
-    setSwitch($('sw-ldac'), s.connectionMode === 2, !s.connected || s.spatial === 1);
-    setSwitch($('sw-game'), s.connectionMode === 1, !s.connected);
+    var levels = $('anc-levels');
+    var showLevels = featureObj('anc') && featureObj('anc').levels === true;
+    levels.hidden = !showLevels;
+    if (showLevels) {
+      var chips = levels.querySelectorAll('.chip');
+      for (var k = 0; k < chips.length; k++) {
+        var lv = Number(chips[k].getAttribute('data-anc-level'));
+        chips[k].classList.toggle('active', !!s.connected && s.listenMode === 1 && s.ancLevel === lv);
+        chips[k].classList.toggle('dim', !s.connected);
+      }
+    }
 
-    $('preset-name').textContent = presetName(s.preset);
+    var sp = spatialFeature();
+    var spSupported = sp.supported === true;
+    var spModes = spSupported && sp.modes === true;
+    var q = qualityFeature();
+    var qSupported = q.supported === true;
+    var conflict = spSupported && qSupported && q.conflictsWithSpatial === true;
+
+    $('row-spatial').hidden = !spSupported;
+    if (spSupported) {
+      $('row-spatial').classList.toggle('mode-link', spModes);
+      $('spatial-value').hidden = !spModes;
+      $('spatial-chev').hidden = !spModes;
+      $('sw-spatial').hidden = spModes;
+      if (spModes) {
+        $('spatial-value').textContent = spatialModeName(s.spatialMode);
+      } else {
+        setSwitch($('sw-spatial'), s.spatial === 1, !s.connected || (conflict && s.highQualityAudio === 1));
+      }
+    }
+
+    $('row-quality').hidden = !qSupported;
+    if (qSupported) {
+      $('quality-label').textContent = qualityLabel();
+      setSwitch($('sw-quality'), s.highQualityAudio === 1, !s.connected || (conflict && s.spatial === 1));
+    }
+
+    var gameSupported = featureOn('gameMode');
+    $('row-game').hidden = !gameSupported;
+    if (gameSupported) {
+      setSwitch($('sw-game'), s.gameMode === 1, !s.connected);
+    }
+
+    var hint = $('mode-hint');
+    if (conflict) {
+      hint.hidden = false;
+      hint.textContent = '空间音效与 ' + qualityLabel() + ' 不可同时开启';
+    } else {
+      hint.hidden = true;
+    }
+
+    var personalNoise = featureOn('personalNoise');
+    var wearDetection = featureOn('wearDetection');
+    var findEarbuds = featureOn('findEarbuds');
+    var gestures = featureOn('gestures');
+    $('row-personal-noise').hidden = !personalNoise;
+    if (personalNoise) {
+      setSwitch($('sw-personal-noise'), s.personalNoise === 1, !s.connected);
+    }
+    $('row-wear').hidden = !wearDetection;
+    if (wearDetection) {
+      setSwitch($('sw-wear'), s.wearDetection === 1, !s.connected);
+    }
+    $('row-find').hidden = !findEarbuds;
+    if (findEarbuds) {
+      $('find-value').textContent = s.finding ? '响铃中 · 点击停止' : '播放提示音';
+    }
+    $('go-gestures').hidden = !gestures;
+    $('more-card').hidden = !(personalNoise || wearDetection || findEarbuds || gestures);
+    $('personal-noise-hint').hidden = !personalNoise;
+
+    $('sound-label').textContent = equalizerFeature().label || '风格音效';
+    $('preset-name').textContent = currentPresetName();
+    $('go-sound').hidden = !(equalizerFeature().presets === true);
+    $('go-dual').hidden = dualFeature().supported !== true;
+    $('row-guide-card').hidden = !featureOn('guide');
+
+    var homeNote = $('home-build-note');
+    if (homeNote) homeNote.textContent = '本地直连，无需联网 · v' + (bridge('getVersion') || '1.5.0');
   }
 
   // ---------------- 设备页 ----------------
@@ -216,9 +394,10 @@
       errEl.hidden = true;
     }
 
+    var fallbackName = s.model || '耳机';
     var connEl = $('connecting-card');
     if (s.connecting) {
-      $('connecting-name').textContent = s.deviceName || '1MORE SonoFlow S';
+      $('connecting-name').textContent = s.deviceName || fallbackName;
       $('connecting-sub').textContent = s.stage || '正在建立蓝牙连接，请稍候…';
       connEl.hidden = false;
     } else {
@@ -228,7 +407,7 @@
     var connCard = $('connected-card');
     if (s.connected) {
       connCard.hidden = false;
-      $('cur-dev-name').textContent = s.deviceName || '1MORE SonoFlow S';
+      $('cur-dev-name').textContent = s.deviceName || fallbackName;
       $('cur-dev-addr').textContent = s.deviceAddress || '';
     } else {
       connCard.hidden = true;
@@ -275,31 +454,71 @@
     bridge('connectOrPair', addr);
   }
 
-  // ---------------- 风格音效 ----------------
-  function buildSoundGrid() {
-    var html = '';
-    for (var i = 0; i < PRESETS.length; i++) {
-      html += '<button class="sound-tile" data-preset="' + i + '">' + WAVE_SVG +
-        '<span class="sound-tile-name">' + PRESETS[i] + '</span></button>';
+  // ---------------- 音效 ----------------
+  function soundBuildKey() {
+    var eq = equalizerFeature();
+    if (eq.style === 'master') {
+      var arr = (state && state.eqPresets) || [];
+      return 'master:' + arr.map(function (p) { return p.id + ':' + p.name; }).join('|');
     }
-    html += '<button class="sound-tile sound-tile-custom" data-custom="1" data-preset="12">' + WAVE_SVG +
-      '<span class="sound-tile-name">' + CUSTOM_NAME + '</span><span class="chev">' + CHEV_SVG + '</span></button>';
+    return 'grid:' + (eq.custom === true ? '1' : '0');
+  }
+
+  function buildSoundGrid() {
+    var eq = equalizerFeature();
+    var html = '';
+    if (eq.style === 'master') {
+      var presets = (state && state.eqPresets) || [];
+      for (var i = 0; i < presets.length; i++) {
+        html += '<button class="sound-tile" data-preset="' + escHtml(presets[i].id) + '">' + WAVE_SVG +
+          '<span class="sound-tile-name">' + escHtml(presets[i].name || ('音效 ' + presets[i].id)) + '</span></button>';
+      }
+      if (!presets.length) {
+        html = '<div class="empty" style="grid-column:1/-1">' + (state && state.connected ? '正在读取音效列表…' : '连接耳机后可查看内置音效') + '</div>';
+      }
+    } else {
+      for (var j = 0; j < PRESETS.length; j++) {
+        html += '<button class="sound-tile" data-preset="' + j + '">' + WAVE_SVG +
+          '<span class="sound-tile-name">' + PRESETS[j] + '</span></button>';
+      }
+      if (eq.custom === true) {
+        html += '<button class="sound-tile sound-tile-custom" data-custom="1" data-preset="12">' + WAVE_SVG +
+          '<span class="sound-tile-name">' + CUSTOM_NAME + '</span><span class="chev">' + CHEV_SVG + '</span></button>';
+      }
+    }
     $('sound-grid').innerHTML = html;
-    soundBuilt = true;
+    soundBuiltKey = soundBuildKey();
   }
 
   function renderSound() {
     if (!state) return;
-    if (!soundBuilt) buildSoundGrid();
+    var eq = equalizerFeature();
+    var key = soundBuildKey();
+    if (key !== soundBuiltKey) buildSoundGrid();
     var tiles = document.querySelectorAll('#sound-grid .sound-tile');
     for (var i = 0; i < tiles.length; i++) {
       var p = tiles[i].getAttribute('data-preset');
       var active = p !== null && Number(p) === state.preset;
       tiles[i].classList.toggle('active', active);
     }
+    $('sound-title').textContent = eq.label || '风格音效';
+    $('sound-note').textContent = eq.style === 'master'
+      ? '音效预设由耳机内置，切换后会自动回读确认。'
+      : '「自定义音效」可调节 10 段均衡器（±3 dB）。';
     $('sound-sub').textContent = state.connected
-      ? ('当前音效：' + presetName(state.preset))
+      ? ('当前音效：' + currentPresetName())
       : '耳机未连接，无法切换音效';
+  }
+
+  // ---------------- 空间音效模式 ----------------
+  function renderSpatial() {
+    if (!state) return;
+    var rows = document.querySelectorAll('#screen-spatial .option-row');
+    for (var i = 0; i < rows.length; i++) {
+      var mode = Number(rows[i].getAttribute('data-spatial-mode'));
+      rows[i].classList.toggle('active', state.spatialMode === mode);
+      rows[i].classList.toggle('dim', !state.connected);
+    }
   }
 
   // ---------------- 自定义 EQ ----------------
@@ -370,7 +589,6 @@
     if (!eqBuilt) buildEqColumns();
     if (!customDraft) initCustomDraft();
     if (pendingEq) {
-      // 已下发、等待耳机确认：确认前保持草稿显示，确认后切换到设备回读值
       if (state.eq && sameEq(state.eq, pendingEq)) {
         customDraft = state.eq.slice();
         pendingEq = null;
@@ -388,26 +606,152 @@
   // ---------------- 双设备 ----------------
   function renderDual() {
     if (!state) return;
-    setSwitch($('sw-dual'), state.dual === 1, !state.connected);
-    var txt;
-    if (state.dual === 1) txt = '已开启';
-    else if (state.dual === 0) txt = '已关闭';
-    else txt = state.connected ? '读取中…' : '未连接';
-    $('dual-status').textContent = '当前状态：' + txt;
+    var df = dualFeature();
+    var dualSupported = df.supported === true;
+    var peersEnabled = df.peers === true;
+    $('dual-switch-card').hidden = !dualSupported;
+    $('dual-status').hidden = !dualSupported;
+    if (dualSupported) {
+      setSwitch($('sw-dual'), state.dual === 1, !state.connected);
+      var txt;
+      if (state.dual === 1) txt = '已开启';
+      else if (state.dual === 0) txt = '已关闭';
+      else txt = state.connected ? (state.ready ? '设备未报告该状态' : '读取中…') : '未连接';
+      $('dual-status').textContent = '当前状态：' + txt;
+    }
+    if (!dualSupported) {
+      $('dual-desc').textContent = '当前耳机未报告双设备连接开关。';
+      $('peers-wrap').hidden = true;
+      return;
+    }
+    $('dual-desc').textContent = peersEnabled
+      ? '开启后，耳机可同时保持与两台设备的蓝牙连接，并在两台设备之间切换音频。下方显示耳机当前报告的已连接设备。'
+      : '开启后，耳机可同时保持与两台设备（例如手机 + 电脑）的蓝牙连接，并在两台设备之间切换音频。切换时耳机可能会短暂断开并重新连接。';
+    if (!peersEnabled) {
+      $('peers-wrap').hidden = true;
+      return;
+    }
+    var peers = state.peers || [];
+    var wrap = $('peers-wrap');
+    var list = $('peers-list');
+    if (!state.connected && !peers.length) {
+      wrap.hidden = true;
+      return;
+    }
+    wrap.hidden = false;
+    if (!peers.length) {
+      setHtmlIfChanged(list, '<div class="empty">' + (state.connected ? '暂未读取到设备列表' : '耳机未连接') + '</div>');
+      return;
+    }
+    setHtmlIfChanged(list, peers.map(function (p) {
+      var sub = p.connected ? (p.audioActive ? '已连接 · 音频活动中' : '已连接') : '未连接';
+      var self = p.thisDevice ? '<span class="peer-self">本机</span>' : '';
+      return '<div class="dev-row peer-row"><div class="dev-row-main">' +
+        '<div class="dev-row-name">' + escHtml(p.name || '未命名设备') + self + '</div>' +
+        '<div class="dev-row-addr">' + escHtml(sub) + '</div></div>' +
+        (p.connected ? '<span class="pill ok">已连接</span>' : '') + '</div>';
+    }).join(''));
+  }
+
+  // ---------------- 耳机操控 ----------------
+  function findGesture(deviceType, button, action) {
+    var list = (state && state.gestures) || [];
+    for (var i = 0; i < list.length; i++) {
+      var g = list[i];
+      if (Number(g.deviceType) === deviceType && Number(g.button) === button && Number(g.action) === action) return g;
+    }
+    return null;
+  }
+
+  function renderGestures() {
+    if (!state) return;
+    var wrap = $('gestures-wrap');
+    if (!state.connected) {
+      setHtmlIfChanged(wrap, '<div class="card list-card"><div class="empty">耳机未连接，连接后可读取耳机操控设置</div></div>');
+      return;
+    }
+    var list = state.gestures || [];
+    if (!list.length) {
+      setHtmlIfChanged(wrap, '<div class="card list-card"><div class="empty">' +
+        (state.ready ? '尚未读取到耳机操控设置，点击下方按钮重试' : '正在读取耳机操控设置…') + '</div></div>');
+      return;
+    }
+    var order = [];
+    var groups = {};
+    for (var i = 0; i < list.length; i++) {
+      var g = list[i];
+      var side = g.sideLabel || ('设备 ' + g.deviceType);
+      if (!groups[side]) { groups[side] = []; order.push(side); }
+      groups[side].push(g);
+    }
+    var html = '';
+    for (var k = 0; k < order.length; k++) {
+      var sideName = order[k];
+      html += '<div class="section-label">' + escHtml(sideName) + '</div><div class="card">';
+      var items = groups[sideName];
+      for (var j = 0; j < items.length; j++) {
+        var it = items[j];
+        html += '<button class="row row-link gesture-row" data-g-device="' + escHtml(it.deviceType) +
+          '" data-g-button="' + escHtml(it.button) + '" data-g-action="' + escHtml(it.action) + '">' +
+          '<span class="row-label">' + escHtml(it.actionLabel || '手势') + '</span>' +
+          '<span class="row-value">' + escHtml(it.fnLabel || '—') + '</span>' +
+          '<span class="chev">' + CHEV_SVG + '</span></button>';
+      }
+      html += '</div>';
+    }
+    setHtmlIfChanged(wrap, html);
+  }
+
+  function openGestureSheet(g) {
+    gestureSheetTarget = {
+      deviceType: Number(g.deviceType),
+      button: Number(g.button),
+      action: Number(g.action)
+    };
+    $('gesture-sheet-title').textContent = (g.sideLabel ? g.sideLabel + ' · ' : '') + (g.actionLabel || '选择功能');
+    var choices = g.choices || [];
+    var html = '';
+    for (var i = 0; i < choices.length; i++) {
+      var c = choices[i];
+      html += '<button class="sheet-option' + (Number(c.fn) === Number(g.fn) ? ' active' : '') +
+        '" data-fn="' + escHtml(c.fn) + '"><span>' + escHtml(c.label) + '</span><span class="sheet-check">✓</span></button>';
+    }
+    $('gesture-sheet-options').innerHTML = html;
+    $('gesture-sheet').hidden = false;
+  }
+
+  function closeGestureSheet() {
+    gestureSheetTarget = null;
+    $('gesture-sheet').hidden = true;
   }
 
   // ---------------- 连接信息 ----------------
+  function podBatteryText(s) {
+    var l = s.batteryLeft >= 0 ? (s.batteryLeft + '%') : '--';
+    var r = s.batteryRight >= 0 ? (s.batteryRight + '%') : '--';
+    var c = s.batteryCase >= 0 ? (s.batteryCase + '%') : '--';
+    return '左 ' + l + ' · 右 ' + r + ' · 盒 ' + c;
+  }
+
   function renderSettings() {
     if (!state) return;
     var s = state;
     $('info-name').textContent = s.deviceName || '—';
+    $('info-model').textContent = s.model || '—';
     $('info-addr').textContent = s.deviceAddress || '—';
     $('info-conn').textContent = s.connected ? '已连接' : (s.connecting ? '正在连接…' : '未连接');
     $('info-fw').textContent = s.firmware || '—';
-    $('info-battery').textContent = s.battery >= 0 ? (s.battery + '%') : '—';
+    $('info-battery').textContent = !s.connected ? '—'
+      : (batteryFeature().style === 'components' ? podBatteryText(s) : (s.battery >= 0 ? (s.battery + '%') : '—'));
     $('info-listen').textContent = listenName(s.listenMode);
-    $('info-connmode').textContent = connName(s.connectionMode);
-    $('info-preset').textContent = presetName(s.preset);
+    $('info-connmode').textContent = s.connected ? connectionInfoText(s) : '—';
+    $('info-preset').textContent = currentPresetName();
+
+    var bn = $('build-note');
+    if (bn) {
+      var ver = bridge('getVersion') || '1.5.0';
+      bn.textContent = '耳机控制 v' + ver + ' · 本地直连，无需联网';
+    }
 
     var logArr = s.logs || [];
     var txt = logArr.join('\n');
@@ -425,8 +769,10 @@
     renderHome();
     if (current === 'devices') renderDevices();
     else if (current === 'sound') renderSound();
+    else if (current === 'spatial') renderSpatial();
     else if (current === 'custom') renderCustom();
     else if (current === 'dual') renderDual();
+    else if (current === 'gestures') renderGestures();
     else if (current === 'settings') renderSettings();
   }
 
@@ -447,30 +793,107 @@
         btn.addEventListener('click', function () {
           if (!ensureConnected()) return;
           var mode = Number(btn.getAttribute('data-mode'));
-          if (state.listenMode === mode) return;
+          // 已处于降噪子档时再点「降噪」应能回到普通降噪主模式
+          if (state.listenMode === mode && !(mode === 1 && state.ancLevel >= 0)) return;
           bridge('setListenMode', mode);
         });
       })(segItems[j]);
     }
 
-    $('sw-spatial').addEventListener('click', function () {
+    var ancChips = document.querySelectorAll('#anc-levels .chip');
+    for (var c = 0; c < ancChips.length; c++) {
+      (function (btn) {
+        btn.addEventListener('click', function () {
+          if (!ensureConnected()) return;
+          var level = Number(btn.getAttribute('data-anc-level'));
+          bridge('setAncLevel', level);
+        });
+      })(ancChips[c]);
+    }
+
+    $('row-spatial').addEventListener('click', function () {
+      var sp = spatialFeature();
+      if (sp.supported === true && sp.modes === true) {
+        if (!ensureConnected()) return;
+        navigate('spatial');
+      }
+    });
+
+    $('sw-spatial').addEventListener('click', function (ev) {
+      if (ev && ev.stopPropagation) ev.stopPropagation();
+      if (spatialFeature().modes === true) return;
       if (!ensureConnected()) return;
       bridge('setSpatial', state.spatial !== 1);
     });
 
-    $('sw-ldac').addEventListener('click', function () {
+    $('sw-quality').addEventListener('click', function () {
       if (!ensureConnected()) return;
-      bridge('setConnectionMode', state.connectionMode === 2 ? 0 : 2);
+      bridge('setHighQualityAudio', state.highQualityAudio !== 1);
     });
 
     $('sw-game').addEventListener('click', function () {
       if (!ensureConnected()) return;
-      bridge('setConnectionMode', state.connectionMode === 1 ? 0 : 1);
+      bridge('setGameMode', state.gameMode !== 1);
     });
 
+    var spatialRows = document.querySelectorAll('#screen-spatial .option-row');
+    for (var spIdx = 0; spIdx < spatialRows.length; spIdx++) {
+      (function (btn) {
+        btn.addEventListener('click', function () {
+          if (!ensureConnected()) return;
+          var mode = Number(btn.getAttribute('data-spatial-mode'));
+          bridge('setSpatialMode', mode);
+        });
+      })(spatialRows[spIdx]);
+    }
+
+    $('sw-personal-noise').addEventListener('click', function () {
+      if (!ensureConnected()) return;
+      bridge('setPersonalNoise', state.personalNoise !== 1);
+    });
+
+    $('sw-wear').addEventListener('click', function () {
+      if (!ensureConnected()) return;
+      bridge('setWearDetection', state.wearDetection !== 1);
+    });
+
+    $('row-find').addEventListener('click', function () {
+      if (!ensureConnected()) return;
+      bridge('setFindEarbuds', !state.finding);
+    });
+
+    $('go-gestures').addEventListener('click', function () { navigate('gestures'); });
     $('go-sound').addEventListener('click', function () { navigate('sound'); });
     $('go-dual').addEventListener('click', function () { navigate('dual'); });
     $('go-guide').addEventListener('click', function () { navigate('guide'); });
+
+    $('btn-gestures-refresh').addEventListener('click', function () {
+      bridge('refresh');
+      toast('已重新读取状态');
+    });
+
+    $('gestures-wrap').addEventListener('click', function (ev) {
+      var row = ev.target.closest ? ev.target.closest('.gesture-row') : null;
+      if (!row) return;
+      if (!ensureConnected()) return;
+      var g = findGesture(Number(row.getAttribute('data-g-device')),
+        Number(row.getAttribute('data-g-button')), Number(row.getAttribute('data-g-action')));
+      if (g) openGestureSheet(g);
+    });
+
+    $('gesture-sheet-options').addEventListener('click', function (ev) {
+      var opt = ev.target.closest ? ev.target.closest('.sheet-option') : null;
+      if (!opt || !gestureSheetTarget) return;
+      var target = gestureSheetTarget;
+      var fn = Number(opt.getAttribute('data-fn'));
+      closeGestureSheet();
+      bridge('setGesture', target.deviceType, target.button, target.action, fn);
+    });
+
+    $('gesture-sheet-cancel').addEventListener('click', closeGestureSheet);
+    $('gesture-sheet').addEventListener('click', function (ev) {
+      if (ev.target === $('gesture-sheet')) closeGestureSheet();
+    });
 
     // 设备页
     $('btn-enable-bt').addEventListener('click', function () { bridge('enableBluetooth'); });
@@ -483,13 +906,15 @@
     $('bonded-list').addEventListener('click', onDeviceListClick);
     $('scan-list').addEventListener('click', onDeviceListClick);
 
-    // 风格音效
+    // 音效
     $('sound-grid').addEventListener('click', function (ev) {
       var t = ev.target.closest ? ev.target.closest('.sound-tile') : null;
       if (!t) return;
       if (t.getAttribute('data-custom')) { navigate('custom'); return; }
+      var p = t.getAttribute('data-preset');
+      if (p === null) return;
       if (!ensureConnected()) return;
-      bridge('setPreset', Number(t.getAttribute('data-preset')));
+      bridge('setPreset', Number(p));
     });
 
     // 自定义 EQ
@@ -553,7 +978,6 @@
 
   window.__onSonoToast = function (msg) {
     var s = String(msg == null ? '' : msg);
-    // 自定义 EQ 下发被耳机拒绝/无响应/断开：立即解除待确认态并回读设备真实值，不等兜底定时器
     if (pendingEq && (s.indexOf('设置自定义音效失败') >= 0 || s.indexOf('切换自定义音效失败') >= 0
         || s.indexOf('耳机连接已断开') >= 0)) {
       if (pendingEqTimer) { clearTimeout(pendingEqTimer); pendingEqTimer = null; }
@@ -564,6 +988,10 @@
   };
 
   window.__handleBack = function () {
+    if (!$('gesture-sheet').hidden) {
+      closeGestureSheet();
+      return true;
+    }
     return goBack();
   };
 
@@ -576,7 +1004,9 @@
     var ver = bridge('getVersion');
     if (ver) {
       var bn = document.getElementById('build-note');
-      if (bn) bn.textContent = 'SonoFlow S 控制器 v' + ver + ' · 协议参考 1MORE App 2.4.6';
+      if (bn) bn.textContent = '耳机控制 v' + ver + ' · 本地直连，无需联网';
+      var hn = document.getElementById('home-build-note');
+      if (hn) hn.textContent = '本地直连，无需联网 · v' + ver;
     }
     buildEqColumns();
     bindEvents();

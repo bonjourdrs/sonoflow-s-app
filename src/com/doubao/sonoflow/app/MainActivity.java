@@ -280,7 +280,7 @@ public class MainActivity extends Activity implements SonoController.Listener {
         try {
             new android.app.AlertDialog.Builder(this)
                     .setTitle("需要蓝牙权限")
-                    .setMessage("请在系统设置中为 SonoFlow S 开启「附近的设备」权限（Android 11 及以下为「位置信息」），才能搜索并连接耳机。")
+                    .setMessage("请在系统设置中为「耳机控制」开启「附近的设备」权限（Android 11 及以下为「位置信息」），才能搜索并连接耳机。")
                     .setPositiveButton("去设置", (d, w) -> {
                         try {
                             Intent i = new Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS,

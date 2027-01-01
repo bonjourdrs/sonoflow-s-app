@@ -27,6 +27,7 @@ import java.io.InputStream;
 import java.io.OutputStream;
 import java.lang.reflect.Method;
 import java.util.ArrayDeque;
+import java.util.ArrayList;
 import java.util.Iterator;
 import java.util.List;
 import java.util.LinkedHashMap;
@@ -57,6 +58,10 @@ final class SonoController {
 
     private static final String TAG = "SonoController";
     private static final UUID SPP_UUID = UUID.fromString("00001101-0000-1000-8000-00805F9B34FB");
+    private static final UUID HEYMELODY_UUID = UUID.fromString("0000079A-D102-11E1-9B23-00025B00A5A5");
+    private static final int FAMILY_ONEMORE = 0;
+    private static final int FAMILY_HEYMELODY = 1;
+    private static final int HM_TIMEOUT_MS = 1600;
     private static final String PREFS = "sonoflow";
     private static final String KEY_LAST_ADDRESS = "last_address";
 
@@ -110,6 +115,38 @@ final class SonoController {
     private int seq = 0;
     private String pendingBondAddress = null;
 
+    // ---- OPPO / HeyMelody 状态（同样由 lock 保护）----
+    private int family = FAMILY_ONEMORE;
+    private int hmSeq = 0;
+    private String hmProductId = "";
+    private String hmModel = "";
+    private int batteryLeft = -1;
+    private int batteryRight = -1;
+    private int batteryCase = -1;
+    private boolean batteryLeftCharging = false;
+    private boolean batteryRightCharging = false;
+    private boolean batteryCaseCharging = false;
+    private int ancLevel = -1;          // OPPO 子档协议编号 4/5/6/7
+    private int hmSpatialMode = -1;     // 0x012A 读回的模式；-1 未知/不支持
+    private boolean hmNotifyInitialized = false;
+    private boolean hmReady = false;
+    private boolean hmGestureRetryUsed = false;
+    private boolean finding = false;
+    private final LinkedHashMap<Integer, Integer> hmFeatures = new LinkedHashMap<>();
+    private final List<HeyMelodyProtocol.EqPreset> hmEqPresets = new ArrayList<>();
+    private final List<HeyMelodyProtocol.Peer> hmPeers = new ArrayList<>();
+    private final List<HeyMelodyProtocol.GestureRecord> hmGestures = new ArrayList<>();
+    private final Runnable findTimeoutRunnable = new Runnable() {
+        @Override
+        public void run() {
+            synchronized (lock) {
+                if (!finding) return;
+                finding = false;
+            }
+            notifyState();
+        }
+    };
+
     // ---- 队列 ----
     private final LinkedBlockingQueue<Task> tasks = new LinkedBlockingQueue<>();
     private final LinkedBlockingQueue<OneMoreProtocol.Frame> incoming = new LinkedBlockingQueue<>();
@@ -129,7 +166,11 @@ final class SonoController {
             @Override
             public void run() {
                 if (workerRunning && connected) {
-                    tasks.offer(makeRead(OneMoreProtocol.CMD_GET_BINAURAL_INFO));
+                    boolean hm;
+                    synchronized (lock) {
+                        hm = family == FAMILY_HEYMELODY;
+                    }
+                    tasks.offer(makeRead(hm ? HeyMelodyProtocol.CMD_BATTERY : OneMoreProtocol.CMD_GET_BINAURAL_INFO));
                 }
                 mainHandler.postDelayed(this, BATTERY_POLL_MS);
             }
@@ -225,6 +266,133 @@ final class SonoController {
         }
     }
 
+    private static String protoPrefKey(String address) {
+        return "proto_" + (address == null ? "" : address.toUpperCase(Locale.ROOT));
+    }
+
+    /** 按已保存协议或设备名判断使用 1MORE 还是 HeyMelody 协议。需持有 lock。 */
+    private int resolveFamilyLocked(String address, String name) {
+        String saved = prefs.getString(protoPrefKey(address), "");
+        if ("heymelody".equals(saved)) return FAMILY_HEYMELODY;
+        if ("onemore".equals(saved)) return FAMILY_ONEMORE;
+        return HeyMelodyProtocol.looksLikeOppo(name) ? FAMILY_HEYMELODY : FAMILY_ONEMORE;
+    }
+
+    private boolean isHmFamily() {
+        synchronized (lock) {
+            return family == FAMILY_HEYMELODY;
+        }
+    }
+
+    private void resetHmStateLocked() {
+        hmSeq = 0;
+        hmProductId = "";
+        hmModel = "";
+        batteryLeft = -1;
+        batteryRight = -1;
+        batteryCase = -1;
+        batteryLeftCharging = false;
+        batteryRightCharging = false;
+        batteryCaseCharging = false;
+        ancLevel = -1;
+        hmSpatialMode = -1;
+        hmNotifyInitialized = false;
+        hmReady = false;
+        hmGestureRetryUsed = false;
+        finding = false;
+        mainHandler.removeCallbacks(findTimeoutRunnable);
+        hmFeatures.clear();
+        hmEqPresets.clear();
+        hmPeers.clear();
+        hmGestures.clear();
+    }
+
+    private boolean hasFeatureLocked(int id) {
+        return hmFeatures.containsKey(id);
+    }
+
+    /** 返回 0/1；设备未报告或值不是明确的 0/1 时返回 -1。 */
+    private int featureValueLocked(int id) {
+        Integer v = hmFeatures.get(id);
+        if (v == null) return -1;
+        if (v == 0) return 0;
+        if (v == 1) return 1;
+        return -1;
+    }
+
+    private int gameFeatureIdLocked() {
+        if (hasFeatureLocked(HeyMelodyProtocol.FEATURE_GAME_MAIN)) return HeyMelodyProtocol.FEATURE_GAME_MAIN;
+        if (hasFeatureLocked(HeyMelodyProtocol.FEATURE_GAME_LEGACY)) return HeyMelodyProtocol.FEATURE_GAME_LEGACY;
+        return -1;
+    }
+
+    /** 由 OPPO 原始字段推导出与 1MORE 共用的 listenMode/spatial/connectionMode/dual/battery。 */
+    private void recomputeHmDerivedLocked() {
+        int sp = -1;
+        if (hmSpatialMode >= 0) {
+            sp = hmSpatialMode > 0 ? 1 : 0;
+        } else if (hasFeatureLocked(HeyMelodyProtocol.FEATURE_SPATIAL_LEGACY)) {
+            sp = featureValueLocked(HeyMelodyProtocol.FEATURE_SPATIAL_LEGACY);
+        }
+        spatial = sp;
+
+        int gameId = gameFeatureIdLocked();
+        int game = gameId >= 0 ? featureValueLocked(gameId) : -1;
+        int hires = featureValueLocked(HeyMelodyProtocol.FEATURE_HIRES);
+        if (hires == 1) connectionMode = 2;
+        else if (game == 1) connectionMode = 1;
+        else if (hasFeatureLocked(HeyMelodyProtocol.FEATURE_HIRES)
+                || hasFeatureLocked(HeyMelodyProtocol.FEATURE_GAME_MAIN)
+                || hasFeatureLocked(HeyMelodyProtocol.FEATURE_GAME_LEGACY)
+                || hmReady) connectionMode = 0;
+        else connectionMode = -1;
+
+        dual = featureValueLocked(HeyMelodyProtocol.FEATURE_DUAL);
+
+        int mainBattery = -1;
+        if (batteryLeft >= 0) mainBattery = batteryLeft;
+        if (batteryRight >= 0) mainBattery = mainBattery < 0 ? batteryRight : Math.min(mainBattery, batteryRight);
+        if (mainBattery < 0) mainBattery = batteryCase;
+        battery = mainBattery;
+    }
+
+    private void applyHmAncIndexLocked(int idx) {
+        if (idx < 0) return;
+        if (idx == HeyMelodyProtocol.ANC_OFF || idx == HeyMelodyProtocol.ANC_OFF_ALT) {
+            listenMode = 0;
+            ancLevel = -1;
+        } else if (idx == HeyMelodyProtocol.ANC_TRANSPARENCY || idx == HeyMelodyProtocol.ANC_TRANSPARENCY_ALT) {
+            listenMode = 3;
+            ancLevel = -1;
+        } else if (idx == HeyMelodyProtocol.ANC_ON) {
+            listenMode = 1;
+            ancLevel = -1;
+        } else if (idx == HeyMelodyProtocol.ANC_DEEP || idx == HeyMelodyProtocol.ANC_MEDIUM
+                || idx == HeyMelodyProtocol.ANC_LIGHT || idx == HeyMelodyProtocol.ANC_SMART) {
+            listenMode = 1;
+            ancLevel = idx;
+        }
+    }
+
+    private void applyHmEqCurrentLocked(int id) {
+        if (id < 0) return;
+        preset = id;
+        for (HeyMelodyProtocol.EqPreset p : hmEqPresets) {
+            p.selected = p.id == id;
+        }
+    }
+
+    private void applyHmBatteryLocked(HeyMelodyProtocol.Battery b) {
+        if (b == null) return;
+        batteryLeft = b.left;
+        batteryRight = b.right;
+        batteryCase = b.batteryCase;
+        batteryLeftCharging = b.leftCharging;
+        batteryRightCharging = b.rightCharging;
+        batteryCaseCharging = b.caseCharging;
+        recomputeHmDerivedLocked();
+    }
+
     void connect(String address) {
         if (address == null || address.isEmpty()) return;
         if (adapter == null) {
@@ -265,6 +433,7 @@ final class SonoController {
                 toast("正在连接中，请稍候…");
                 return;
             }
+            int resolvedFamily = resolveFamilyLocked(address, name);
             myGen = ++generation;
             old = socket;
             oldConnecting = connectingSocket;
@@ -273,8 +442,10 @@ final class SonoController {
             out = null;
             connected = false;
             connecting = true;
+            family = resolvedFamily;
             deviceAddress = address;
-            deviceName = (name != null && !name.isEmpty()) ? name : "1MORE SonoFlow S";
+            deviceName = (name != null && !name.isEmpty()) ? name
+                    : (resolvedFamily == FAMILY_HEYMELODY ? "OPPO 耳机" : "1MORE SonoFlow S");
             lastError = "";
             connectStage = "正在准备连接…";
             battery = -1;
@@ -285,6 +456,8 @@ final class SonoController {
             preset = -1;
             eq = null;
             firmware = "";
+            resetHmStateLocked();
+            if (resolvedFamily == FAMILY_HEYMELODY) hmModel = HeyMelodyProtocol.guessModel(name);
             scanning = false;
             seq = 0;
             userDisconnected = false;
@@ -329,6 +502,7 @@ final class SonoController {
             preset = -1;
             eq = null;
             firmware = "";
+            resetHmStateLocked();
             lastError = "";
             connectStage = "";
         }
@@ -355,6 +529,20 @@ final class SonoController {
 
     void refreshAll() {
         if (!requireConnected()) return;
+        if (isHmFamily()) {
+            offerReads(new int[]{
+                    HeyMelodyProtocol.CMD_BATTERY,
+                    HeyMelodyProtocol.CMD_ANC,
+                    HeyMelodyProtocol.CMD_FEATURES,
+                    HeyMelodyProtocol.CMD_SPATIAL,
+                    HeyMelodyProtocol.CMD_EQ_CURRENT,
+                    HeyMelodyProtocol.CMD_EQ_ALL,
+                    HeyMelodyProtocol.CMD_PEERS,
+                    HeyMelodyProtocol.CMD_GESTURES,
+                    HeyMelodyProtocol.CMD_VERSION
+            });
+            return;
+        }
         offerReads(new int[]{
                 OneMoreProtocol.CMD_GET_BINAURAL_INFO,
                 OneMoreProtocol.CMD_GET_LISTEN_MODE,
@@ -508,6 +696,21 @@ final class SonoController {
             return;
         }
         if (!requireConnected()) return;
+        if (isHmFamily()) {
+            final int index = mode == 1 ? HeyMelodyProtocol.ANC_ON
+                    : (mode == 3 ? HeyMelodyProtocol.ANC_TRANSPARENCY : HeyMelodyProtocol.ANC_OFF);
+            Task hm = makeWrite(HeyMelodyProtocol.CMD_SET_ANC, HeyMelodyProtocol.setAnc(index), "切换降噪模式",
+                    HM_TIMEOUT_MS, new int[]{HeyMelodyProtocol.CMD_ANC});
+            hm.onAck = () -> {
+                synchronized (lock) {
+                    listenMode = mode;
+                    if (mode != 1) ancLevel = -1;
+                }
+                notifyState();
+            };
+            tasks.offer(hm);
+            return;
+        }
         Task t = makeWrite(OneMoreProtocol.CMD_SET_LISTEN_MODE, new byte[]{(byte) mode}, "切换降噪模式",
                 REPLY_TIMEOUT_MS, new int[]{OneMoreProtocol.CMD_GET_LISTEN_MODE});
         // 等耳机确认成功（ack=1）后再提交本地状态，避免拒绝/超时造成界面与设备不一致
@@ -520,12 +723,21 @@ final class SonoController {
         tasks.offer(t);
     }
 
+    /** 通用连接模式入口：1MORE 直接写连接模式，OPPO 映射到 Hi-Res / 游戏模式。 */
     void setConnectionMode(int mode) {
         if (mode != OneMoreProtocol.CONN_STANDARD && mode != OneMoreProtocol.CONN_GAME
                 && mode != OneMoreProtocol.CONN_LDAC) {
             return;
         }
         if (!requireConnected()) return;
+        if (isHmFamily()) {
+            hmSetConnectionMode(mode);
+            return;
+        }
+        setOneMoreConnectionMode(mode);
+    }
+
+    private void setOneMoreConnectionMode(int mode) {
         synchronized (lock) {
             if (mode == OneMoreProtocol.CONN_LDAC && spatial == 1) {
                 toast("请先关闭空间音效，空间音效与 LDAC 不可同时开启");
@@ -553,7 +765,25 @@ final class SonoController {
     }
 
     void setSpatial(boolean on) {
+        setSpatialMode(on ? 1 : 0);
+    }
+
+    /** 通用空间音效入口：mode 0 关 / 1 开（固定）/ 2 头部跟踪（仅支持模式子页的机型）。 */
+    void setSpatialMode(int mode) {
+        if (mode < 0 || mode > 2) return;
         if (!requireConnected()) return;
+        if (isHmFamily()) {
+            hmSetSpatialMode(mode);
+            return;
+        }
+        if (mode == 2) {
+            toast("当前耳机不支持头部跟踪空间音效");
+            return;
+        }
+        setOneMoreSpatial(mode == 1);
+    }
+
+    private void setOneMoreSpatial(boolean on) {
         synchronized (lock) {
             if (on && connectionMode == OneMoreProtocol.CONN_LDAC) {
                 toast("请先关闭 LDAC，空间音效与 LDAC 不可同时开启");
@@ -574,6 +804,18 @@ final class SonoController {
 
     void setDualDevice(boolean on) {
         if (!requireConnected()) return;
+        if (isHmFamily()) {
+            boolean supported;
+            synchronized (lock) {
+                supported = hasFeatureLocked(HeyMelodyProtocol.FEATURE_DUAL);
+            }
+            if (!supported) {
+                toast("当前耳机未报告双设备连接开关");
+                return;
+            }
+            setHmFeature(HeyMelodyProtocol.FEATURE_DUAL, on, on ? "开启双设备连接" : "关闭双设备连接");
+            return;
+        }
         Task t = makeWrite(OneMoreProtocol.CMD_SET_DUAL_DEVICE, new byte[]{(byte) (on ? 1 : 0)},
                 on ? "开启双设备连接" : "关闭双设备连接", REPLY_TIMEOUT_MS,
                 new int[]{OneMoreProtocol.CMD_GET_DUAL_DEVICE});
@@ -586,9 +828,264 @@ final class SonoController {
         tasks.offer(t);
     }
 
-    void setPreset(int index) {
-        if (index < 0 || index > OneMoreProtocol.PRESET_CUSTOM) return;
+    private static String ancLevelName(int level) {
+        if (level == HeyMelodyProtocol.ANC_SMART) return "智能动态";
+        if (level == HeyMelodyProtocol.ANC_DEEP) return "深度降噪";
+        if (level == HeyMelodyProtocol.ANC_MEDIUM) return "中度降噪";
+        if (level == HeyMelodyProtocol.ANC_LIGHT) return "轻度降噪";
+        return "降噪档位";
+    }
+
+    /** OPPO：选择降噪子档（智能动态/深度/中度/轻度）。 */
+    void setAncLevel(int level) {
+        if (level != HeyMelodyProtocol.ANC_SMART && level != HeyMelodyProtocol.ANC_DEEP
+                && level != HeyMelodyProtocol.ANC_MEDIUM && level != HeyMelodyProtocol.ANC_LIGHT) {
+            return;
+        }
         if (!requireConnected()) return;
+        if (!isHmFamily()) return;
+        Task t = makeWrite(HeyMelodyProtocol.CMD_SET_ANC, HeyMelodyProtocol.setAnc(level),
+                "切换至" + ancLevelName(level), HM_TIMEOUT_MS, new int[]{HeyMelodyProtocol.CMD_ANC});
+        t.onAck = () -> {
+            synchronized (lock) {
+                listenMode = 1;
+                ancLevel = level;
+            }
+            notifyState();
+        };
+        tasks.offer(t);
+    }
+
+    private void setHmFeature(int featureId, boolean on, String label) {
+        Task t = makeWrite(HeyMelodyProtocol.CMD_SET_FEATURE, HeyMelodyProtocol.setFeature(featureId, on), label,
+                HM_TIMEOUT_MS, new int[]{HeyMelodyProtocol.CMD_FEATURES});
+        t.onAck = () -> {
+            synchronized (lock) {
+                hmFeatures.put(featureId, on ? 1 : 0);
+                recomputeHmDerivedLocked();
+            }
+            notifyState();
+        };
+        tasks.offer(t);
+    }
+
+    /** 通用游戏模式入口。 */
+    void setGameMode(boolean on) {
+        if (!requireConnected()) return;
+        if (!isHmFamily()) {
+            setOneMoreConnectionMode(on ? OneMoreProtocol.CONN_GAME : OneMoreProtocol.CONN_STANDARD);
+            return;
+        }
+        int id;
+        synchronized (lock) {
+            id = gameFeatureIdLocked();
+        }
+        if (id < 0) {
+            toast("当前耳机未报告游戏模式开关");
+            return;
+        }
+        setHmFeature(id, on, on ? "开启游戏模式" : "关闭游戏模式");
+    }
+
+    /** 通用高清音频入口：1MORE 为 LDAC，OPPO 为 Hi-Res 模式。 */
+    void setHighQualityAudio(boolean on) {
+        if (!requireConnected()) return;
+        if (!isHmFamily()) {
+            boolean already;
+            synchronized (lock) {
+                already = on ? connectionMode == OneMoreProtocol.CONN_LDAC
+                        : connectionMode != OneMoreProtocol.CONN_LDAC;
+            }
+            if (already) return;
+            setOneMoreConnectionMode(on ? OneMoreProtocol.CONN_LDAC : OneMoreProtocol.CONN_STANDARD);
+            return;
+        }
+        boolean supported;
+        synchronized (lock) {
+            supported = hasFeatureLocked(HeyMelodyProtocol.FEATURE_HIRES);
+        }
+        if (!supported) {
+            toast("当前耳机未报告 Hi-Res 高清音频开关");
+            return;
+        }
+        setHmFeature(HeyMelodyProtocol.FEATURE_HIRES, on, on ? "开启 Hi-Res 模式" : "关闭 Hi-Res 模式");
+    }
+
+    void setHiRes(boolean on) {
+        setHighQualityAudio(on);
+    }
+
+    private void hmSetConnectionMode(int mode) {
+        if (mode == OneMoreProtocol.CONN_LDAC) {
+            setHighQualityAudio(true);
+            return;
+        }
+        if (mode == OneMoreProtocol.CONN_GAME) {
+            setGameMode(true);
+            return;
+        }
+        boolean hiresOn, gameOn, gameSupported;
+        synchronized (lock) {
+            hiresOn = featureValueLocked(HeyMelodyProtocol.FEATURE_HIRES) == 1;
+            int gameId = gameFeatureIdLocked();
+            gameSupported = gameId >= 0;
+            gameOn = gameSupported && featureValueLocked(gameId) == 1;
+        }
+        // 标准模式：Hi-Res 与游戏模式同时为 1 时两者都要关闭
+        if (hiresOn) setHighQualityAudio(false);
+        if (gameOn) setGameMode(false);
+        if (!hiresOn && !gameOn && gameSupported) toast("当前已是标准连接模式");
+    }
+
+    private void hmSetSpatialMode(int mode) {
+        boolean modern, legacy;
+        synchronized (lock) {
+            modern = hmSpatialMode >= 0;
+            legacy = !modern && hasFeatureLocked(HeyMelodyProtocol.FEATURE_SPATIAL_LEGACY);
+        }
+        String label = mode == 0 ? "关闭空间音效" : (mode == 2 ? "切换头部跟踪空间音效" : "切换固定空间音效");
+        if (modern) {
+            Task t = makeWrite(HeyMelodyProtocol.CMD_SET_SPATIAL, HeyMelodyProtocol.setSpatialMode(mode),
+                    label, HM_TIMEOUT_MS, new int[]{HeyMelodyProtocol.CMD_SPATIAL});
+            t.onAck = () -> {
+                synchronized (lock) {
+                    hmSpatialMode = mode;
+                    recomputeHmDerivedLocked();
+                }
+                notifyState();
+            };
+            tasks.offer(t);
+        } else if (legacy) {
+            if (mode == 2) {
+                toast("当前耳机不支持头部跟踪空间音效");
+                return;
+            }
+            boolean on = mode == 1;
+            Task t = makeWrite(HeyMelodyProtocol.CMD_SET_FEATURE,
+                    HeyMelodyProtocol.setFeature(HeyMelodyProtocol.FEATURE_SPATIAL_LEGACY, on),
+                    on ? "开启空间音效" : "关闭空间音效", HM_TIMEOUT_MS, new int[]{HeyMelodyProtocol.CMD_FEATURES});
+            t.onAck = () -> {
+                synchronized (lock) {
+                    hmFeatures.put(HeyMelodyProtocol.FEATURE_SPATIAL_LEGACY, on ? 1 : 0);
+                    recomputeHmDerivedLocked();
+                }
+                notifyState();
+            };
+            tasks.offer(t);
+        } else {
+            toast("当前耳机未报告空间音效支持");
+        }
+    }
+
+    void setPersonalNoise(boolean on) {
+        if (!requireConnected()) return;
+        if (!isHmFamily()) {
+            toast("当前耳机不支持个性化降噪");
+            return;
+        }
+        boolean supported;
+        synchronized (lock) {
+            supported = hasFeatureLocked(HeyMelodyProtocol.FEATURE_PERSONAL_NOISE);
+        }
+        if (!supported) {
+            toast("当前耳机未报告个性化降噪开关");
+            return;
+        }
+        setHmFeature(HeyMelodyProtocol.FEATURE_PERSONAL_NOISE, on,
+                on ? "开启个性化降噪" : "关闭个性化降噪");
+    }
+
+    void setWearDetection(boolean on) {
+        if (!requireConnected()) return;
+        if (!isHmFamily()) {
+            toast("当前耳机不支持佩戴检测");
+            return;
+        }
+        boolean supported;
+        synchronized (lock) {
+            supported = hasFeatureLocked(HeyMelodyProtocol.FEATURE_WEAR_DETECTION);
+        }
+        if (!supported) {
+            toast("当前耳机未报告佩戴检测开关");
+            return;
+        }
+        setHmFeature(HeyMelodyProtocol.FEATURE_WEAR_DETECTION, on,
+                on ? "开启佩戴检测" : "关闭佩戴检测");
+    }
+
+    void setFindEarbuds(boolean on) {
+        if (!requireConnected()) return;
+        if (!isHmFamily()) {
+            toast("当前耳机不支持查找耳机");
+            return;
+        }
+        Task t = makeWrite(HeyMelodyProtocol.CMD_FIND, HeyMelodyProtocol.findEarbuds(on),
+                on ? "查找耳机" : "停止查找耳机", HM_TIMEOUT_MS, null);
+        t.onAck = () -> {
+            synchronized (lock) {
+                finding = on;
+            }
+            mainHandler.removeCallbacks(findTimeoutRunnable);
+            if (on) mainHandler.postDelayed(findTimeoutRunnable, 50000);
+            notifyState();
+        };
+        tasks.offer(t);
+    }
+
+    void setGesture(int deviceType, int button, int action, int fn) {
+        if (!requireConnected()) return;
+        if (!isHmFamily()) return;
+        if (deviceType < 0 || deviceType > 255 || button < 0 || button > 255
+                || action < 0 || action > 255 || fn < 0 || fn > 255) {
+            return;
+        }
+        Task t = makeWrite(HeyMelodyProtocol.CMD_SET_GESTURE,
+                HeyMelodyProtocol.setGesture(deviceType, button, action, fn),
+                "设置耳机操控", HM_TIMEOUT_MS, new int[]{HeyMelodyProtocol.CMD_GESTURES});
+        t.onAck = () -> {
+            synchronized (lock) {
+                for (HeyMelodyProtocol.GestureRecord g : hmGestures) {
+                    if (g.deviceType == deviceType && g.button == button && g.action == action) {
+                        g.fn = fn;
+                    }
+                }
+            }
+            notifyState();
+        };
+        tasks.offer(t);
+    }
+
+    void setPreset(int index) {
+        if (!requireConnected()) return;
+        if (isHmFamily()) {
+            if (index < 0 || index > 255) return;
+            synchronized (lock) {
+                if (!hmEqPresets.isEmpty()) {
+                    boolean found = false;
+                    for (HeyMelodyProtocol.EqPreset p : hmEqPresets) {
+                        if (p.id == index) {
+                            found = true;
+                            break;
+                        }
+                    }
+                    if (!found) {
+                        toast("耳机未报告该音效预设");
+                        return;
+                    }
+                }
+            }
+            Task hm = makeWrite(HeyMelodyProtocol.CMD_SET_EQ, HeyMelodyProtocol.setEq(index), "切换音效",
+                    HM_TIMEOUT_MS, new int[]{HeyMelodyProtocol.CMD_EQ_CURRENT, HeyMelodyProtocol.CMD_EQ_ALL});
+            hm.onAck = () -> {
+                synchronized (lock) {
+                    applyHmEqCurrentLocked(index);
+                }
+                notifyState();
+            };
+            tasks.offer(hm);
+            return;
+        }
+        if (index < 0 || index > OneMoreProtocol.PRESET_CUSTOM) return;
         int[] readBacks = index == OneMoreProtocol.PRESET_CUSTOM
                 ? new int[]{OneMoreProtocol.CMD_GET_PRESET_SOUND, OneMoreProtocol.CMD_GET_EQ_PARAMETERS}
                 : new int[]{OneMoreProtocol.CMD_GET_PRESET_SOUND};
@@ -606,6 +1103,10 @@ final class SonoController {
     /** 下发自定义 EQ：先切到「自定义音效(0C)」，成功后再写 10 段参数。 */
     void applyCustomEq(String jsonArray) {
         if (!requireConnected()) return;
+        if (isHmFamily()) {
+            toast("当前耳机的自定义均衡器暂未适配");
+            return;
+        }
         int[] gains;
         try {
             JSONArray arr = new JSONArray(jsonArray);
@@ -703,7 +1204,7 @@ final class SonoController {
         try {
             ClipboardManager cm = (ClipboardManager) context.getSystemService(Context.CLIPBOARD_SERVICE);
             if (cm == null) throw new IllegalStateException("no clipboard");
-            cm.setPrimaryClip(ClipData.newPlainText("SonoFlow S 调试日志", text));
+            cm.setPrimaryClip(ClipData.newPlainText("耳机控制调试日志", text));
             toast("日志已复制到剪贴板");
         } catch (Exception e) {
             toast("复制失败，请长按日志手动复制");
@@ -718,12 +1219,118 @@ final class SonoController {
                 o.put("connecting", connecting);
                 o.put("deviceAddress", deviceAddress);
                 o.put("deviceName", deviceName);
+                boolean isHm = family == FAMILY_HEYMELODY;
+                o.put("platform", isHm ? "heymelody" : "onemore");
+                o.put("brand", isHm ? "OPPO" : "1MORE");
+                o.put("model", isHm ? (hmModel.isEmpty() ? HeyMelodyProtocol.guessModel(deviceName) : hmModel)
+                        : "SonoFlow S");
+                o.put("ready", !isHm || hmReady);
                 o.put("battery", battery);
+                o.put("batteryLeft", isHm ? batteryLeft : -1);
+                o.put("batteryRight", isHm ? batteryRight : -1);
+                o.put("batteryCase", isHm ? batteryCase : -1);
+                o.put("batteryLeftCharging", isHm && batteryLeftCharging);
+                o.put("batteryRightCharging", isHm && batteryRightCharging);
+                o.put("batteryCaseCharging", isHm && batteryCaseCharging);
                 o.put("listenMode", listenMode);
+                o.put("ancLevel", isHm ? ancLevel : -1);
                 o.put("connectionMode", connectionMode);
+                int gameVal;
+                int hiResVal;
+                if (isHm) {
+                    int gid = gameFeatureIdLocked();
+                    gameVal = gid >= 0 ? featureValueLocked(gid) : -1;
+                    hiResVal = hasFeatureLocked(HeyMelodyProtocol.FEATURE_HIRES)
+                            ? featureValueLocked(HeyMelodyProtocol.FEATURE_HIRES) : -1;
+                } else {
+                    gameVal = connectionMode < 0 ? -1 : (connectionMode == OneMoreProtocol.CONN_GAME ? 1 : 0);
+                    hiResVal = connectionMode < 0 ? -1 : (connectionMode == OneMoreProtocol.CONN_LDAC ? 1 : 0);
+                }
+                o.put("gameMode", gameVal);
+                o.put("hiRes", hiResVal);
+                o.put("highQualityAudio", hiResVal);
+                int spatialModeVal = isHm
+                        ? (hmSpatialMode >= 0 ? hmSpatialMode : (spatial == 1 ? 1 : (spatial == 0 ? 0 : -1)))
+                        : spatial;
                 o.put("spatial", spatial);
+                o.put("spatialMode", spatialModeVal);
                 o.put("dual", dual);
                 o.put("preset", preset);
+                o.put("personalNoise", isHm && hasFeatureLocked(HeyMelodyProtocol.FEATURE_PERSONAL_NOISE)
+                        ? featureValueLocked(HeyMelodyProtocol.FEATURE_PERSONAL_NOISE) : -1);
+                o.put("wearDetection", isHm && hasFeatureLocked(HeyMelodyProtocol.FEATURE_WEAR_DETECTION)
+                        ? featureValueLocked(HeyMelodyProtocol.FEATURE_WEAR_DETECTION) : -1);
+                o.put("finding", isHm && finding);
+
+                JSONArray eqPresetsArr = new JSONArray();
+                if (isHm) {
+                    for (HeyMelodyProtocol.EqPreset ep : hmEqPresets) {
+                        JSONObject it = new JSONObject();
+                        it.put("id", ep.id);
+                        it.put("name", ep.name);
+                        it.put("selected", ep.selected);
+                        eqPresetsArr.put(it);
+                    }
+                }
+                o.put("eqPresets", eqPresetsArr);
+
+                JSONArray peersArr = new JSONArray();
+                if (isHm) {
+                    for (HeyMelodyProtocol.Peer peer : hmPeers) {
+                        JSONObject it = new JSONObject();
+                        it.put("name", peer.name);
+                        it.put("connected", peer.connected);
+                        it.put("thisDevice", peer.thisDevice);
+                        it.put("audioActive", peer.audioActive);
+                        peersArr.put(it);
+                    }
+                }
+                o.put("peers", peersArr);
+
+                JSONArray gesturesArr = new JSONArray();
+                if (isHm && !hmGestures.isEmpty()) {
+                    List<HeyMelodyProtocol.GestureRecord> snapshot = new ArrayList<>(hmGestures);
+                    for (HeyMelodyProtocol.GestureRecord g : snapshot) {
+                        JSONObject it = new JSONObject();
+                        it.put("deviceType", g.deviceType);
+                        it.put("button", g.button);
+                        it.put("action", g.action);
+                        it.put("fn", g.fn);
+                        it.put("sideLabel", DeviceProfile.gestureSideLabel(g.deviceType));
+                        it.put("actionLabel", DeviceProfile.gestureActionLabel(g.button, g.action));
+                        it.put("fnLabel", DeviceProfile.gestureLabelForRecord(hmProductId, g, snapshot));
+                        JSONArray choicesArr = new JSONArray();
+                        for (DeviceProfile.GestureChoice c : DeviceProfile.gestureChoicesForRecord(hmProductId, g, snapshot)) {
+                            JSONObject cj = new JSONObject();
+                            cj.put("fn", c.fn);
+                            cj.put("label", c.label);
+                            choicesArr.put(cj);
+                        }
+                        it.put("choices", choicesArr);
+                        gesturesArr.put(it);
+                    }
+                }
+                o.put("gestures", gesturesArr);
+
+                DeviceProfile.Features fp;
+                if (isHm) {
+                    boolean spatialSupported = hmSpatialMode >= 0
+                            || hasFeatureLocked(HeyMelodyProtocol.FEATURE_SPATIAL_LEGACY);
+                    boolean spatialModes = hmSpatialMode >= 0;
+                    boolean gameSupported = gameFeatureIdLocked() >= 0;
+                    boolean dualSupported = hasFeatureLocked(HeyMelodyProtocol.FEATURE_DUAL);
+                    boolean gesturesSupported = DeviceProfile.supportsGestures(hmProductId) || !hmGestures.isEmpty();
+                    boolean personalNoiseSupported = hasFeatureLocked(HeyMelodyProtocol.FEATURE_PERSONAL_NOISE);
+                    boolean wearSupported = hasFeatureLocked(HeyMelodyProtocol.FEATURE_WEAR_DETECTION);
+                    fp = DeviceProfile.heymelody(spatialSupported, spatialModes,
+                            hasFeatureLocked(HeyMelodyProtocol.FEATURE_HIRES), gameSupported,
+                            dualSupported, gesturesSupported, personalNoiseSupported, wearSupported);
+                } else {
+                    fp = DeviceProfile.onemore();
+                }
+                o.put("features", featuresToJson(fp));
+                o.put("heroImage", fp.heroImage);
+
                 if (eq != null) {
                     JSONArray eqArr = new JSONArray();
                     for (int v : eq) eqArr.put(v);
@@ -775,6 +1382,31 @@ final class SonoController {
         return o.toString();
     }
 
+    private static JSONObject featuresToJson(DeviceProfile.Features f) throws JSONException {
+        JSONObject o = new JSONObject();
+        o.put("battery", new JSONObject().put("style", f.batteryComponents ? "components" : "single"));
+        o.put("anc", new JSONObject().put("levels", f.ancLevels));
+        o.put("spatial", new JSONObject().put("supported", f.spatialSupported).put("modes", f.spatialModes));
+        o.put("audioQuality", new JSONObject()
+                .put("supported", f.highQualitySupported)
+                .put("type", f.highQualityType == null ? "" : f.highQualityType)
+                .put("label", f.highQualityLabel == null ? "" : f.highQualityLabel)
+                .put("conflictsWithSpatial", f.highQualityConflictsWithSpatial));
+        o.put("gameMode", f.gameMode);
+        o.put("equalizer", new JSONObject()
+                .put("presets", f.eqPresets)
+                .put("style", f.eqStyle)
+                .put("label", f.eqLabel)
+                .put("custom", f.customEq));
+        o.put("dualDevice", new JSONObject().put("supported", f.dualSupported).put("peers", f.dualPeers));
+        o.put("gestures", f.gestures);
+        o.put("findEarbuds", f.findEarbuds);
+        o.put("personalNoise", f.personalNoise);
+        o.put("wearDetection", f.wearDetection);
+        o.put("guide", f.guide);
+        return o;
+    }
+
     private boolean isBondedLocked(String address) {
         return bondedMap.containsKey(address);
     }
@@ -806,6 +1438,7 @@ final class SonoController {
         boolean write;
         boolean silent;
         boolean connectTask;
+        boolean readyTask;
         String connectAddress;
         int generation;
         int[] readBacks;
@@ -818,14 +1451,41 @@ final class SonoController {
             t.generation = gen;
             return t;
         }
+
+        static Task ready() {
+            Task t = new Task();
+            t.readyTask = true;
+            return t;
+        }
     }
 
     private Task makeRead(int cmd) {
         Task t = new Task();
         t.cmd = cmd;
-        t.payload = cmd == OneMoreProtocol.CMD_GET_EQ_PARAMETERS
-                ? OneMoreProtocol.buildEqReadPayload() : OneMoreProtocol.EMPTY;
-        t.timeoutMs = REPLY_TIMEOUT_MS;
+        boolean hm;
+        synchronized (lock) {
+            hm = family == FAMILY_HEYMELODY;
+        }
+        if (hm) {
+            if (cmd == HeyMelodyProtocol.CMD_ANC) t.payload = HeyMelodyProtocol.queryAnc();
+            else if (cmd == HeyMelodyProtocol.CMD_FEATURES) t.payload = HeyMelodyProtocol.queryFeatures();
+            else t.payload = HeyMelodyProtocol.empty();
+            t.timeoutMs = HM_TIMEOUT_MS;
+        } else {
+            t.payload = cmd == OneMoreProtocol.CMD_GET_EQ_PARAMETERS
+                    ? OneMoreProtocol.buildEqReadPayload() : OneMoreProtocol.EMPTY;
+            t.timeoutMs = REPLY_TIMEOUT_MS;
+        }
+        t.write = false;
+        return t;
+    }
+
+    /** 需要自定义查询负载的读取任务（如 0x0108 触摸表回退负载）。 */
+    private Task makeReadWithPayload(int cmd, byte[] payload, int timeoutMs) {
+        Task t = new Task();
+        t.cmd = cmd;
+        t.payload = payload;
+        t.timeoutMs = timeoutMs;
         t.write = false;
         return t;
     }
@@ -875,6 +1535,14 @@ final class SonoController {
                 doConnect(t);
                 continue;
             }
+            if (t.readyTask) {
+                synchronized (lock) {
+                    hmReady = true;
+                    recomputeHmDerivedLocked();
+                }
+                notifyState();
+                continue;
+            }
             runTask(t);
             try {
                 Thread.sleep(WRITE_GAP_MS);
@@ -886,10 +1554,17 @@ final class SonoController {
 
     private void drainIncoming() {
         OneMoreProtocol.Frame f;
-        while ((f = incoming.poll()) != null) handleUnsolicited(f);
+        while ((f = incoming.poll()) != null) {
+            if (isHmFamily()) handleHmUnsolicited(f);
+            else handleUnsolicited(f);
+        }
     }
 
     private void runTask(Task t) {
+        if (isHmFamily()) {
+            runHmTask(t);
+            return;
+        }
         BluetoothSocket s = socket;
         OutputStream o = out;
         final int myGen;
@@ -1002,6 +1677,396 @@ final class SonoController {
         }
     }
 
+    // =================== HeyMelody 任务与状态处理 ===================
+
+    private void runHmTask(Task t) {
+        BluetoothSocket s = socket;
+        OutputStream o = out;
+        final int myGen;
+        synchronized (lock) {
+            myGen = generation;
+        }
+        if (!connected || s == null || o == null) {
+            if (t.write && !t.silent) {
+                toast(t.label + "失败：耳机未连接");
+                offerReads(t.readBacks);
+            }
+            return;
+        }
+        int mySeq;
+        synchronized (lock) {
+            hmSeq = (hmSeq + 1) & 0xFF;
+            if (hmSeq == 0) hmSeq = 1;
+            mySeq = hmSeq;
+        }
+        int expected = HeyMelodyProtocol.replyCmd(t.cmd);
+        incoming.removeIf(f -> f.command == expected);
+        byte[] frame = HeyMelodyProtocol.encode(t.cmd, mySeq, t.payload);
+        try {
+            o.write(frame);
+            o.flush();
+            log("TX " + HeyMelodyProtocol.cmdName(t.cmd) + " " + HeyMelodyProtocol.hexHead(t.payload, 24)
+                    + "  [" + HeyMelodyProtocol.hex(frame) + "]");
+        } catch (IOException e) {
+            log("TX 失败（" + HeyMelodyProtocol.cmdName(t.cmd) + "）: " + e.getMessage());
+            handleIoLoss(s, e);
+            if (t.write && !t.silent && generation == myGen && connected) {
+                toast(t.label + "失败：连接已断开");
+            }
+            return;
+        }
+
+        long deadline = SystemClock.elapsedRealtime() + t.timeoutMs;
+        byte[] reply = null;
+        boolean got = false;
+        while (true) {
+            long remain = deadline - SystemClock.elapsedRealtime();
+            if (remain <= 0) break;
+            OneMoreProtocol.Frame f;
+            try {
+                f = incoming.poll(remain, TimeUnit.MILLISECONDS);
+            } catch (InterruptedException e) {
+                return;
+            }
+            if (f == null) break;
+            if (f.command == expected) {
+                reply = f.payload;
+                got = true;
+                break;
+            }
+            handleHmUnsolicited(f);
+        }
+
+        if (!got) {
+            if (myGen != generation || !connected) return;
+            log("RX 超时 " + HeyMelodyProtocol.cmdName(t.cmd));
+            if (t.write) {
+                if (!t.silent) {
+                    toast(t.label + "失败：耳机无响应");
+                    offerReads(t.readBacks);
+                }
+            } else {
+                handleHmReadUnavailable(t.cmd);
+            }
+            return;
+        }
+        log("RX " + HeyMelodyProtocol.cmdName(t.cmd) + " " + HeyMelodyProtocol.hexHead(reply, 24));
+
+        if (t.write) {
+            int st = HeyMelodyProtocol.status(reply);
+            if (st == 0) {
+                if (t.onAck != null) t.onAck.run();
+                offerReads(t.readBacks);
+            } else {
+                if (!t.silent) {
+                    String extra = st >= 0 ? String.format(Locale.US, "（0x%02X）", st) : "";
+                    toast(t.label + "失败：耳机拒绝" + extra);
+                }
+                offerReads(t.readBacks);
+            }
+        } else {
+            handleHmRead(t.cmd, reply);
+        }
+    }
+
+    private void handleHmRead(int cmd, byte[] payload) {
+        int st = HeyMelodyProtocol.status(payload);
+        if (st != 0) {
+            log("HM " + HeyMelodyProtocol.cmdName(cmd) + " 返回状态 " + st);
+            handleHmReadUnavailable(cmd);
+            return;
+        }
+        boolean notify = false;
+        switch (cmd) {
+            case HeyMelodyProtocol.CMD_CAPABILITY:
+                log("HM 能力位图 " + HeyMelodyProtocol.hexHead(
+                        payload.length > 1 ? java.util.Arrays.copyOfRange(payload, 1, payload.length) : payload, 24));
+                break;
+            case HeyMelodyProtocol.CMD_PRODUCT_ID: {
+                String pid = HeyMelodyProtocol.decodeProductId(payload);
+                if (pid != null) {
+                    synchronized (lock) {
+                        hmProductId = pid;
+                        hmModel = HeyMelodyProtocol.modelName(pid);
+                        prefs.edit().putString(protoPrefKey(deviceAddress), "heymelody").apply();
+                    }
+                    log("HM 型号 " + pid + " → " + HeyMelodyProtocol.modelName(pid));
+                    notify = true;
+                }
+                break;
+            }
+            case HeyMelodyProtocol.CMD_VERSION: {
+                HeyMelodyProtocol.VersionInfo info = HeyMelodyProtocol.decodeVersion(payload);
+                if (info != null && !info.earVersion.isEmpty()) {
+                    synchronized (lock) {
+                        firmware = info.earVersion;
+                    }
+                    notify = true;
+                }
+                break;
+            }
+            case HeyMelodyProtocol.CMD_BATTERY: {
+                HeyMelodyProtocol.Battery b = HeyMelodyProtocol.decodeBattery(payload);
+                if (b != null) {
+                    synchronized (lock) {
+                        applyHmBatteryLocked(b);
+                    }
+                    notify = true;
+                }
+                break;
+            }
+            case HeyMelodyProtocol.CMD_ANC: {
+                int idx = HeyMelodyProtocol.decodeAncIndex(payload);
+                if (idx >= 0) {
+                    synchronized (lock) {
+                        int oldMode = listenMode;
+                        int oldLevel = ancLevel;
+                        applyHmAncIndexLocked(idx);
+                        notify = oldMode != listenMode || oldLevel != ancLevel;
+                    }
+                }
+                break;
+            }
+            case HeyMelodyProtocol.CMD_FEATURES: {
+                java.util.Map<Integer, Integer> map = HeyMelodyProtocol.decodeFeatures(payload);
+                if (map != null) {
+                    synchronized (lock) {
+                        hmFeatures.clear();
+                        hmFeatures.putAll(map);
+                        recomputeHmDerivedLocked();
+                    }
+                    log("HM 功能开关 " + map);
+                    notify = true;
+                }
+                break;
+            }
+            case HeyMelodyProtocol.CMD_EQ_CURRENT: {
+                Integer id = HeyMelodyProtocol.decodeEqCurrent(payload);
+                if (id != null) {
+                    synchronized (lock) {
+                        applyHmEqCurrentLocked(id);
+                    }
+                    notify = true;
+                }
+                break;
+            }
+            case HeyMelodyProtocol.CMD_EQ_ALL: {
+                java.util.List<HeyMelodyProtocol.EqPreset> list = HeyMelodyProtocol.decodeEqPresets(payload);
+                if (list != null && !list.isEmpty()) {
+                    synchronized (lock) {
+                        applyHmEqListLocked(list);
+                    }
+                    notify = true;
+                }
+                break;
+            }
+            case HeyMelodyProtocol.CMD_GESTURES: {
+                java.util.List<HeyMelodyProtocol.GestureRecord> list = HeyMelodyProtocol.decodeGestures(payload);
+                if (list != null) {
+                    synchronized (lock) {
+                        hmGestures.clear();
+                        hmGestures.addAll(list);
+                        hmGestureRetryUsed = false;
+                    }
+                    log("HM 耳机操控 " + list.size() + " 项");
+                    notify = true;
+                }
+                break;
+            }
+            case HeyMelodyProtocol.CMD_SPATIAL: {
+                int mode = HeyMelodyProtocol.decodeSpatialMode(payload);
+                synchronized (lock) {
+                    if (mode >= 0) hmSpatialMode = mode;
+                    recomputeHmDerivedLocked();
+                }
+                notify = true;
+                break;
+            }
+            case HeyMelodyProtocol.CMD_PEERS: {
+                java.util.List<HeyMelodyProtocol.Peer> peers = HeyMelodyProtocol.decodePeers(payload);
+                if (peers != null) {
+                    synchronized (lock) {
+                        hmPeers.clear();
+                        hmPeers.addAll(peers);
+                    }
+                    notify = true;
+                }
+                break;
+            }
+            case HeyMelodyProtocol.CMD_NOTIFY_SUPPORT: {
+                int[] ids = HeyMelodyProtocol.decodeNotifySupport(payload);
+                if (ids == null) ids = new int[]{1, 2, 3};
+                synchronized (lock) {
+                    hmNotifyInitialized = true;
+                }
+                Task reg = makeWrite(HeyMelodyProtocol.CMD_REGISTER_NOTIFY, HeyMelodyProtocol.registerNotify(ids),
+                        "注册通知", HM_TIMEOUT_MS, null);
+                reg.silent = true;
+                tasks.offer(reg);
+                break;
+            }
+            default:
+                break;
+        }
+        if (notify) notifyState();
+    }
+
+    private void applyHmEqListLocked(java.util.List<HeyMelodyProtocol.EqPreset> list) {
+        hmEqPresets.clear();
+        hmEqPresets.addAll(list);
+        int selected = -1;
+        for (HeyMelodyProtocol.EqPreset p : hmEqPresets) {
+            if (p.selected) {
+                selected = p.id;
+                break;
+            }
+        }
+        // 列表自带 selected 时以设备上报为准，避免被另一台手机改过的旧本地值覆盖
+        if (selected >= 0) {
+            preset = selected;
+        } else if (preset >= 0) {
+            boolean found = false;
+            for (HeyMelodyProtocol.EqPreset p : hmEqPresets) {
+                if (p.id == preset) {
+                    p.selected = true;
+                    found = true;
+                    break;
+                }
+            }
+            if (!found) preset = -1;
+        }
+    }
+
+    private void handleHmReadUnavailable(int cmd) {
+        boolean notify = false;
+        if (cmd == HeyMelodyProtocol.CMD_GESTURES) {
+            boolean retry;
+            synchronized (lock) {
+                retry = !hmGestureRetryUsed;
+                if (retry) hmGestureRetryUsed = true;
+            }
+            if (retry) {
+                Task t = makeReadWithPayload(HeyMelodyProtocol.CMD_GESTURES,
+                        new byte[]{0x02, 0x03, 0x01}, HM_TIMEOUT_MS);
+                t.delayMs = READBACK_DELAY_MS;
+                tasks.offer(t);
+            }
+        } else if (cmd == HeyMelodyProtocol.CMD_FEATURES) {
+            synchronized (lock) {
+                recomputeHmDerivedLocked();
+            }
+            notify = true;
+        } else if (cmd == HeyMelodyProtocol.CMD_NOTIFY_SUPPORT) {
+            boolean already;
+            synchronized (lock) {
+                already = hmNotifyInitialized;
+                hmNotifyInitialized = true;
+            }
+            if (!already) {
+                Task reg = makeWrite(HeyMelodyProtocol.CMD_REGISTER_NOTIFY,
+                        new byte[]{3, 1, 2, 3}, "注册通知", HM_TIMEOUT_MS, null);
+                reg.silent = true;
+                tasks.offer(reg);
+            }
+        }
+        if (notify) notifyState();
+    }
+
+    private void handleHmUnsolicited(OneMoreProtocol.Frame f) {
+        log("RX* " + HeyMelodyProtocol.cmdName(f.command) + " " + HeyMelodyProtocol.hexHead(f.payload, 32));
+        boolean notify = false;
+        switch (f.command) {
+            case HeyMelodyProtocol.CMD_PUSH: {
+                if (f.payload == null || f.payload.length < 1) break;
+                int event = f.payload[0] & 0xFF;
+                if (event == 0x01) {
+                    HeyMelodyProtocol.Battery b = HeyMelodyProtocol.decodeBatteryPush(f.payload);
+                    if (b != null) {
+                        synchronized (lock) {
+                            applyHmBatteryLocked(b);
+                        }
+                        notify = true;
+                    }
+                } else if (event == 0x03) {
+                    int idx = HeyMelodyProtocol.decodeAncPush(f.payload);
+                    if (idx >= 0) {
+                        synchronized (lock) {
+                            int oldMode = listenMode;
+                            int oldLevel = ancLevel;
+                            applyHmAncIndexLocked(idx);
+                            notify = oldMode != listenMode || oldLevel != ancLevel;
+                        }
+                    }
+                } else if (event == 0x06) {
+                    java.util.List<HeyMelodyProtocol.Peer> peers = HeyMelodyProtocol.decodePeerPush(f.payload);
+                    if (peers != null) {
+                        synchronized (lock) {
+                            hmPeers.clear();
+                            hmPeers.addAll(peers);
+                        }
+                        notify = true;
+                    }
+                }
+                break;
+            }
+            case HeyMelodyProtocol.CMD_PUSH_FEATURE: {
+                if (f.payload != null && f.payload.length >= 3 && f.payload[0] == 0x01) {
+                    int id = f.payload[1] & 0xFF;
+                    int val = f.payload[2] & 0xFF;
+                    if (id == HeyMelodyProtocol.FEATURE_GAME_MAIN || id == HeyMelodyProtocol.FEATURE_GAME_LEGACY
+                            || id == HeyMelodyProtocol.FEATURE_DUAL || id == HeyMelodyProtocol.FEATURE_HIRES
+                            || id == HeyMelodyProtocol.FEATURE_SPATIAL_LEGACY
+                            || id == HeyMelodyProtocol.FEATURE_WEAR_DETECTION
+                            || id == HeyMelodyProtocol.FEATURE_PERSONAL_NOISE) {
+                        synchronized (lock) {
+                            hmFeatures.put(id, val);
+                            recomputeHmDerivedLocked();
+                        }
+                        notify = true;
+                    }
+                }
+                break;
+            }
+            case HeyMelodyProtocol.CMD_PUSH_EQ_CURRENT: {
+                int id = HeyMelodyProtocol.decodeEqCurrentPush(f.payload);
+                if (id >= 0) {
+                    synchronized (lock) {
+                        applyHmEqCurrentLocked(id);
+                    }
+                    notify = true;
+                }
+                break;
+            }
+            case HeyMelodyProtocol.CMD_PUSH_EQ_LIST: {
+                java.util.List<HeyMelodyProtocol.EqPreset> list = HeyMelodyProtocol.decodeEqList(f.payload);
+                if (list != null && !list.isEmpty()) {
+                    synchronized (lock) {
+                        applyHmEqListLocked(list);
+                    }
+                    notify = true;
+                }
+                break;
+            }
+            case HeyMelodyProtocol.CMD_PUSH_SPATIAL: {
+                if (f.payload != null && f.payload.length >= 1) {
+                    int mode = (f.payload.length >= 2 && f.payload[0] == 0)
+                            ? (f.payload[1] & 0xFF) : (f.payload[0] & 0xFF);
+                    if (mode <= 2) {
+                        synchronized (lock) {
+                            hmSpatialMode = mode;
+                            recomputeHmDerivedLocked();
+                        }
+                        notify = true;
+                    }
+                }
+                break;
+            }
+            default:
+                break;
+        }
+        if (notify) notifyState();
+    }
+
     private void handleUnsolicited(OneMoreProtocol.Frame f) {
         log("RX* " + OneMoreProtocol.cmdName(f.command) + " " + OneMoreProtocol.hexHead(f.payload, 24));
         switch (f.command) {
@@ -1099,11 +2164,27 @@ final class SonoController {
 
         BluetoothSocket s = null;
         IOException last = null;
-        // 先直连 RFCOMM 通道 1（绕过 SDP 查询，1MORE 官方 App 的保底方式，耳机 SPP 通道通常就是 1），
-        // 失败再回退到标准 SPP UUID 的 secure / insecure 方式。
-        final String[] stageNames = {"正在尝试通道 1/3：直连 RFCOMM 通道 1", "正在尝试通道 2/3：标准 SPP", "正在尝试通道 3/3：备用 SPP"};
-        final long attemptTimeoutMs = 6000;
-        for (int attempt = 1; attempt <= 3; attempt++) {
+        final boolean hm = isHmFamily();
+        // 1MORE：直连通道 1 → 标准 SPP secure → insecure。
+        // OPPO（HeyMelody）：官方使用服务 UUID 0000079A… 走 SDP 建连；失败时回退到 X 系列实测通道 15 和标准 SPP。
+        final String[] stageNames;
+        final int maxAttempts;
+        final long attemptTimeoutMs;
+        if (hm) {
+            stageNames = new String[]{
+                    "正在连接 OPPO 控制通道（1/4）",
+                    "正在尝试备用 RFCOMM 通道 15（2/4）",
+                    "正在尝试标准 SPP（3/4）",
+                    "正在尝试备用 SPP（4/4）"
+            };
+            maxAttempts = 4;
+            attemptTimeoutMs = 5000;
+        } else {
+            stageNames = new String[]{"正在尝试通道 1/3：直连 RFCOMM 通道 1", "正在尝试通道 2/3：标准 SPP", "正在尝试通道 3/3：备用 SPP"};
+            maxAttempts = 3;
+            attemptTimeoutMs = 6000;
+        }
+        for (int attempt = 1; attempt <= maxAttempts; attempt++) {
             synchronized (lock) {
                 if (myGen != generation) return;
                 connectStage = stageNames[attempt - 1] + "…";
@@ -1112,7 +2193,18 @@ final class SonoController {
             notifyState();
             final BluetoothSocket sock;
             try {
-                if (attempt == 1) {
+                if (hm) {
+                    if (attempt == 1) {
+                        s = dev.createRfcommSocketToServiceRecord(HEYMELODY_UUID);
+                    } else if (attempt == 2) {
+                        Method m = dev.getClass().getMethod("createRfcommSocket", int.class);
+                        s = (BluetoothSocket) m.invoke(dev, 15);
+                    } else if (attempt == 3) {
+                        s = dev.createRfcommSocketToServiceRecord(SPP_UUID);
+                    } else {
+                        s = dev.createInsecureRfcommSocketToServiceRecord(SPP_UUID);
+                    }
+                } else if (attempt == 1) {
                     Method m = dev.getClass().getMethod("createRfcommSocket", int.class);
                     s = (BluetoothSocket) m.invoke(dev, 1);
                 } else if (attempt == 2) {
@@ -1130,7 +2222,7 @@ final class SonoController {
             connectingSocket = sock;
             log("通道 " + attempt + " 已创建 socket，等待手机蓝牙栈完成连接…");
 
-            // 把阻塞的 connect() 放到独立守护线程里等待最多 6 秒：
+            // 把阻塞的 connect() 放到独立守护线程里限时等待：
             // 即使某些机型上 close() 无法打断底层 connect，也保证主流程按时放弃该通道、继续尝试下一种方式
             final AtomicReference<IOException> errRef = new AtomicReference<>();
             final CountDownLatch latch = new CountDownLatch(1);
@@ -1164,7 +2256,7 @@ final class SonoController {
             }
             if (!finished) {
                 last = new IOException("连接超时");
-                log("通道 " + attempt + " 6 秒内未完成连接，放弃该通道并尝试下一种方式");
+                log("通道 " + attempt + " " + (attemptTimeoutMs / 1000) + " 秒内未完成连接，放弃该通道并尝试下一种方式");
             } else {
                 last = errRef.get() != null ? errRef.get() : new IOException("未知错误");
                 log("连接尝试" + attempt + " 失败: " + last.getMessage());
@@ -1173,7 +2265,7 @@ final class SonoController {
             s = null;
             connectingSocket = null;
             if (last != null && "缺少蓝牙权限".equals(last.getMessage())) break;
-            if (attempt < 3) {
+            if (attempt < maxAttempts) {
                 try {
                     Thread.sleep(CONNECT_RETRY_GAP_MS);
                 } catch (InterruptedException ie) {
@@ -1217,22 +2309,44 @@ final class SonoController {
             seq = 0;
         }
         log("已连接 " + deviceName + " (" + address + ")");
-        startReader(s, myGen);
+        startReader(s, myGen, hm);
         notifyState();
 
-        // 首帧握手 004D 01（官方 App 首帧；即使无应答也继续读状态）
-        Task hs = makeWrite(OneMoreProtocol.CMD_HANDSHAKE, new byte[]{0x01}, "握手", 800, null);
-        hs.silent = true;
-        tasks.offer(hs);
-        offerReads(new int[]{
-                OneMoreProtocol.CMD_GET_BINAURAL_INFO,
-                OneMoreProtocol.CMD_GET_LISTEN_MODE,
-                OneMoreProtocol.CMD_GET_CONNECTION_MODE,
-                OneMoreProtocol.CMD_GET_DUAL_DEVICE,
-                OneMoreProtocol.CMD_GET_SPATIAL_AUDIO,
-                OneMoreProtocol.CMD_GET_PRESET_SOUND,
-                OneMoreProtocol.CMD_GET_EQ_PARAMETERS
-        });
+        if (hm) {
+            Task vendor = makeWrite(HeyMelodyProtocol.CMD_VENDOR_ID, HeyMelodyProtocol.vendorId(),
+                    "发送厂商ID", HM_TIMEOUT_MS, null);
+            vendor.silent = true;
+            tasks.offer(vendor);
+            offerReads(new int[]{
+                    HeyMelodyProtocol.CMD_CAPABILITY,
+                    HeyMelodyProtocol.CMD_PRODUCT_ID,
+                    HeyMelodyProtocol.CMD_VERSION,
+                    HeyMelodyProtocol.CMD_NOTIFY_SUPPORT,
+                    HeyMelodyProtocol.CMD_BATTERY,
+                    HeyMelodyProtocol.CMD_ANC,
+                    HeyMelodyProtocol.CMD_FEATURES,
+                    HeyMelodyProtocol.CMD_SPATIAL,
+                    HeyMelodyProtocol.CMD_EQ_CURRENT,
+                    HeyMelodyProtocol.CMD_EQ_ALL,
+                    HeyMelodyProtocol.CMD_PEERS,
+                    HeyMelodyProtocol.CMD_GESTURES
+            });
+            tasks.offer(Task.ready());
+        } else {
+            // 首帧握手 004D 01（官方 App 首帧；即使无应答也继续读状态）
+            Task hs = makeWrite(OneMoreProtocol.CMD_HANDSHAKE, new byte[]{0x01}, "握手", 800, null);
+            hs.silent = true;
+            tasks.offer(hs);
+            offerReads(new int[]{
+                    OneMoreProtocol.CMD_GET_BINAURAL_INFO,
+                    OneMoreProtocol.CMD_GET_LISTEN_MODE,
+                    OneMoreProtocol.CMD_GET_CONNECTION_MODE,
+                    OneMoreProtocol.CMD_GET_DUAL_DEVICE,
+                    OneMoreProtocol.CMD_GET_SPATIAL_AUDIO,
+                    OneMoreProtocol.CMD_GET_PRESET_SOUND,
+                    OneMoreProtocol.CMD_GET_EQ_PARAMETERS
+            });
+        }
     }
 
     private void failConnect(int myGen, String message) {
@@ -1240,7 +2354,10 @@ final class SonoController {
             if (myGen != generation) return;
             connecting = false;
             connected = false;
-            lastError = message + "。请确认耳机已开机、已配对；若手机装有 1MORE 官方 App，请先强行停止或卸载（官方 App 会占用耳机的蓝牙控制通道），并关闭其他手机的连接";
+            boolean hm = family == FAMILY_HEYMELODY;
+            lastError = message + (hm
+                    ? "。请确认耳机已开机、已配对；若手机装有 OPPO 欢律或系统自带的耳机控制页面，请先关闭（会占用耳机的蓝牙控制通道），并关闭其他手机的连接"
+                    : "。请确认耳机已开机、已配对；若手机装有 1MORE 官方 App，请先强行停止或卸载（官方 App 会占用耳机的蓝牙控制通道），并关闭其他手机的连接");
             connectStage = "";
         }
         log(message);
@@ -1248,9 +2365,12 @@ final class SonoController {
         notifyState();
     }
 
-    private void startReader(BluetoothSocket s, int myGen) {
+    private void startReader(BluetoothSocket s, int myGen, boolean hmFamily) {
         Thread t = new Thread(() -> {
-            OneMoreProtocol.FrameParser parser = new OneMoreProtocol.FrameParser();
+            // 连接建立时固定协议族，避免随后的快速切换设备影响当前 reader 的解析器
+            final boolean hm = hmFamily;
+            OneMoreProtocol.FrameParser parser = hm ? null : new OneMoreProtocol.FrameParser();
+            HeyMelodyProtocol.FrameParser hmParser = hm ? new HeyMelodyProtocol.FrameParser() : null;
             byte[] buf = new byte[512];
             try {
                 InputStream in = s.getInputStream();
@@ -1258,10 +2378,18 @@ final class SonoController {
                     int n = in.read(buf);
                     if (n < 0) break;
                     if (n == 0) continue;
-                    List<OneMoreProtocol.Frame> frames = parser.feed(buf, 0, n);
+                    List<OneMoreProtocol.Frame> frames;
+                    if (hm) {
+                        frames = new ArrayList<>();
+                        for (HeyMelodyProtocol.Frame hf : hmParser.feed(buf, 0, n)) {
+                            frames.add(new OneMoreProtocol.Frame(hf.command, hf.payload));
+                        }
+                    } else {
+                        frames = parser.feed(buf, 0, n);
+                    }
                     if (frames.isEmpty()) {
                         // 原始收包日志：解析器没能拆出帧时把字节打出来，便于判断是耳机没回还是帧头/格式不符
-                        log("RX原始 " + OneMoreProtocol.hexHead(java.util.Arrays.copyOfRange(buf, 0, n), 48));
+                        log("RX原始 " + HeyMelodyProtocol.hexHead(java.util.Arrays.copyOfRange(buf, 0, n), 48));
                     }
                     for (OneMoreProtocol.Frame f : frames) incoming.offer(f);
                 }
@@ -1290,8 +2418,12 @@ final class SonoController {
                     dual = -1;
                     preset = -1;
                     eq = null;
+                    resetHmStateLocked();
+                    boolean wasHm = family == FAMILY_HEYMELODY;
                     lastError = shortLived
-                            ? "连接到耳机后立即被断开：耳机的蓝牙控制通道可能被其他 App 或设备占用，请关闭其他设备上的 1MORE App 后重试"
+                            ? (wasHm
+                                    ? "连接到耳机后立即被断开：耳机的蓝牙控制通道可能被其他 App 或设备占用，请关闭 OPPO 欢律 / 系统耳机控制页面后重试"
+                                    : "连接到耳机后立即被断开：耳机的蓝牙控制通道可能被其他 App 或设备占用，请关闭其他设备上的 1MORE App 后重试")
                             : "连接已断开";
                     connectStage = "";
                 }
@@ -1335,9 +2467,13 @@ final class SonoController {
                 dual = -1;
                 preset = -1;
                 eq = null;
+                resetHmStateLocked();
+                boolean hm = family == FAMILY_HEYMELODY;
                 connectStage = "";
                 lastError = shortLived
-                        ? "连接到耳机后立即被断开：耳机的蓝牙控制通道可能被其他 App 或设备占用，请关闭其他设备上的 1MORE App 后重试"
+                        ? (hm
+                                ? "连接到耳机后立即被断开：耳机的蓝牙控制通道可能被其他 App 或设备占用，请关闭 OPPO 欢律 / 系统耳机控制页面后重试"
+                                : "连接到耳机后立即被断开：耳机的蓝牙控制通道可能被其他 App 或设备占用，请关闭其他设备上的 1MORE App 后重试")
                         : "连接已断开：" + e.getMessage();
             }
         }
@@ -1539,7 +2675,9 @@ final class SonoController {
                     }
                     if (n == null || n.trim().isEmpty()) n = "未命名设备";
                     String upper = n.toUpperCase(Locale.ROOT);
-                    if (upper.contains("1MORE") || upper.contains("SONOFLOW")) pri.put(a, n);
+                    if (upper.contains("1MORE") || upper.contains("SONOFLOW")
+                            || upper.contains("ENCO") || upper.contains("OPPO")
+                            || upper.contains("ONEPLUS") || upper.contains("REALME")) pri.put(a, n);
                     else rest.put(a, n);
                 }
             }

@@ -52,6 +52,9 @@ public class SonoWidgetProvider extends AppWidgetProvider {
         int colorActiveText = context.getColor(R.color.widget_active_text);
 
         RemoteViews views = new RemoteViews(context.getPackageName(), R.layout.widget_sono_mini);
+        String model = s.optString("model", "");
+        if (model.isEmpty()) model = connected ? "耳机" : "耳机控制";
+        views.setTextViewText(R.id.widget_model, model);
         views.setTextViewText(R.id.widget_battery, battery >= 0 ? battery + "%" : "--%");
         views.setTextColor(R.id.widget_battery, connected && battery >= 0 ? colorText : colorDim);
         views.setTextColor(R.id.widget_model, connected ? colorModel : colorDim);

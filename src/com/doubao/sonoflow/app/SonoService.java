@@ -90,7 +90,7 @@ public class SonoService extends Service implements SonoController.Listener {
     };
     private int pendingListen = -1;
     private int pendingSpatial = -1;
-    private int pendingLdac = -1;
+    private int pendingHighQuality = -1;
     private int pendingGame = -1;
 
     static void start(Context context) {
@@ -243,11 +243,9 @@ public class SonoService extends Service implements SonoController.Listener {
         } else if (ACTION_SET_SPATIAL.equals(action)) {
             dispatchSpatial(intent.getBooleanExtra(EXTRA_ON, false) ? 1 : 0);
         } else if (ACTION_SET_LDAC.equals(action)) {
-            dispatchConnection(intent.getBooleanExtra(EXTRA_ON, false)
-                    ? OneMoreProtocol.CONN_LDAC : OneMoreProtocol.CONN_STANDARD);
+            dispatchHighQuality(intent.getBooleanExtra(EXTRA_ON, false));
         } else if (ACTION_SET_GAME.equals(action)) {
-            dispatchConnection(intent.getBooleanExtra(EXTRA_ON, false)
-                    ? OneMoreProtocol.CONN_GAME : OneMoreProtocol.CONN_STANDARD);
+            dispatchGame(intent.getBooleanExtra(EXTRA_ON, false));
         }
     }
 
@@ -273,17 +271,24 @@ public class SonoService extends Service implements SonoController.Listener {
         }
     }
 
-    private void dispatchConnection(int mode) {
+    private void dispatchHighQuality(boolean on) {
         if (controller.isConnectedNow()) {
-            controller.setConnectionMode(mode);
+            controller.setHighQualityAudio(on);
             return;
         }
         if (prepareConnectForAction()) {
-            if (mode == OneMoreProtocol.CONN_LDAC || mode == OneMoreProtocol.CONN_STANDARD) {
-                pendingLdac = mode;
-            } else {
-                pendingGame = mode;
-            }
+            pendingHighQuality = on ? 1 : 0;
+            toastToUser("正在连接耳机，连接后自动执行");
+        }
+    }
+
+    private void dispatchGame(boolean on) {
+        if (controller.isConnectedNow()) {
+            controller.setGameMode(on);
+            return;
+        }
+        if (prepareConnectForAction()) {
+            pendingGame = on ? 1 : 0;
             toastToUser("正在连接耳机，连接后自动执行");
         }
     }
@@ -291,33 +296,37 @@ public class SonoService extends Service implements SonoController.Listener {
     private boolean prepareConnectForAction() {
         if (controller.isConnectingNow()) return true;
         if (controller.forceConnectSaved()) return true;
-        toastToUser("无法自动连接，请打开 SonoFlow S 检查蓝牙与配对");
+        toastToUser("无法自动连接，请打开耳机控制检查蓝牙与配对");
         return false;
     }
 
     private void clearPending() {
         pendingListen = -1;
         pendingSpatial = -1;
-        pendingLdac = -1;
+        pendingHighQuality = -1;
         pendingGame = -1;
     }
 
     private void runPendingIfReady(JSONObject o) {
         if (!o.optBoolean("connected", false)) return;
-        // 等首轮状态回读完成后再执行，确保 LDAC/空间音效互斥判断基于耳机真实状态
-        if (o.optInt("listenMode", -1) == -1 || o.optInt("connectionMode", -1) == -1
+        // OPPO/HeyMelody 以初始化 ready 标记为准（可选功能不支持时相关字段可能保持 -1/缺省）；
+        // 1MORE 继续等首轮状态回读完成，确保 LDAC/空间音效互斥判断基于耳机真实状态。
+        boolean hm = "heymelody".equals(o.optString("platform", "onemore"));
+        if (hm) {
+            if (!o.optBoolean("ready", false)) return;
+        } else if (o.optInt("listenMode", -1) == -1 || o.optInt("connectionMode", -1) == -1
                 || o.optInt("spatial", -1) == -1) {
             return;
         }
         int l = pendingListen;
         int s = pendingSpatial;
-        int ld = pendingLdac;
+        int hq = pendingHighQuality;
         int g = pendingGame;
         clearPending();
         if (l >= 0) controller.setListenMode(l);
         if (s >= 0) controller.setSpatial(s == 1);
-        if (ld >= 0) controller.setConnectionMode(ld);
-        if (g >= 0) controller.setConnectionMode(g);
+        if (hq >= 0) controller.setHighQualityAudio(hq == 1);
+        if (g >= 0) controller.setGameMode(g == 1);
     }
 
     private void stopBackground() {
@@ -344,7 +353,13 @@ public class SonoService extends Service implements SonoController.Listener {
             off.put("listenMode", -1);
             off.put("connectionMode", -1);
             off.put("spatial", -1);
+            off.put("spatialMode", -1);
+            off.put("hiRes", -1);
+            off.put("gameMode", -1);
             off.put("deviceName", "");
+            off.put("model", "");
+            off.put("platform", "onemore");
+            off.put("features", new JSONObject());
             off.put("lastError", "");
         } catch (Exception ignored) {
         }
@@ -391,10 +406,17 @@ public class SonoService extends Service implements SonoController.Listener {
     }
 
     private void updateVisualsIfChanged(JSONObject o) {
+        JSONObject features = o.optJSONObject("features");
         String sig = o.optBoolean("connected", false) + "|" + o.optBoolean("connecting", false)
                 + "|" + o.optInt("battery", -1) + "|" + o.optInt("listenMode", -1)
+                + "|" + o.optInt("ancLevel", -1)
                 + "|" + o.optInt("connectionMode", -1) + "|" + o.optInt("spatial", -1)
-                + "|" + o.optString("lastError", "") + "|" + o.optString("deviceName", "");
+                + "|" + o.optInt("spatialMode", -1)
+                + "|" + o.optInt("hiRes", -1) + "|" + o.optInt("gameMode", -1)
+                + "|" + o.optInt("dual", -1) + "|" + o.optInt("preset", -1)
+                + "|" + o.optString("lastError", "") + "|" + o.optString("deviceName", "")
+                + "|" + o.optString("model", "") + "|" + o.optString("platform", "")
+                + "|" + (features == null ? "" : features.toString());
         if (sig.equals(lastVisualSig)) return;
         lastVisualSig = sig;
         SonoStateCache.save(this, o);
@@ -418,7 +440,7 @@ public class SonoService extends Service implements SonoController.Listener {
         NotificationManager nm = (NotificationManager) getSystemService(NOTIFICATION_SERVICE);
         if (nm == null) return;
         NotificationChannel ch = new NotificationChannel(CHANNEL_ID, "耳机后台控制", NotificationManager.IMPORTANCE_LOW);
-        ch.setDescription("保持与 SonoFlow S 耳机的控制连接，并在通知栏显示电量与快捷开关");
+        ch.setDescription("保持与耳机的控制连接，并在通知栏显示电量与快捷开关");
         ch.setShowBadge(false);
         ch.setSound(null, null);
         ch.enableVibration(false);
@@ -447,21 +469,36 @@ public class SonoService extends Service implements SonoController.Listener {
         int listen = o.optInt("listenMode", -1);
         int connMode = o.optInt("connectionMode", -1);
         int spatial = o.optInt("spatial", -1);
+        int hiRes = o.optInt("hiRes", -1);
+        int game = o.optInt("gameMode", -1);
 
+        JSONObject features = o.optJSONObject("features");
+        JSONObject spatialF = features == null ? null : features.optJSONObject("spatial");
+        JSONObject audioQualityF = features == null ? null : features.optJSONObject("audioQuality");
+        boolean spatialSupported = spatialF != null && spatialF.optBoolean("supported", false);
+        boolean highQualitySupported = audioQualityF != null && audioQualityF.optBoolean("supported", false);
+        String highQualityLabel = audioQualityF == null ? "" : audioQualityF.optString("label", "");
+        String model = o.optString("model", "");
+        if (model.isEmpty()) model = o.optString("deviceName", "");
+        if (model.isEmpty()) model = "耳机";
         String title;
         StringBuilder text = new StringBuilder();
         if (connected) {
-            title = "SonoFlow S · " + (battery >= 0 ? battery + "%" : "已连接");
+            title = model + " · " + (battery >= 0 ? battery + "%" : "已连接");
             text.append(listenName(listen));
-            text.append(" · 空间音效").append(spatial == 1 ? "开" : "关");
-            if (connMode == OneMoreProtocol.CONN_LDAC) text.append(" · LDAC");
-            else if (connMode == OneMoreProtocol.CONN_GAME) text.append(" · 游戏模式");
-            else text.append(" · 标准连接");
+            if (spatialSupported) {
+                text.append(" · 空间音效").append(spatial == 1 ? "开" : "关");
+            }
+            if (highQualitySupported && hiRes == 1) text.append(" · ").append(highQualityLabel);
+            if (game == 1) text.append(" · 游戏模式");
+            if (!(highQualitySupported && hiRes == 1) && game != 1 && connMode >= 0) {
+                text.append(" · 标准连接");
+            }
         } else if (connecting) {
-            title = "SonoFlow S · 正在连接…";
+            title = model + " · 正在连接…";
             text.append("正在建立蓝牙控制通道");
         } else {
-            title = "SonoFlow S · 未连接";
+            title = model + " · 未连接";
             if (!o.optString("lastError", "").isEmpty()) text.append("连接失败，点按打开 App 查看");
             else text.append("点按打开 App 连接耳机");
         }
@@ -490,11 +527,13 @@ public class SonoService extends Service implements SonoController.Listener {
                     .putExtra(EXTRA_MODE, nextListen);
             b.addAction(R.drawable.ic_tile_anc, "切换降噪", pendingIntent(this, li, REQ_NOTIF_LISTEN));
 
-            Intent si = new Intent(this, SonoService.class).setAction(ACTION_SET_SPATIAL)
-                    .putExtra(EXTRA_ON, spatial != 1);
-            b.addAction(R.drawable.ic_tile_spatial,
-                    spatial == 1 ? "关闭空间音效" : "开启空间音效",
-                    pendingIntent(this, si, REQ_NOTIF_SPATIAL));
+            if (spatialSupported) {
+                Intent si = new Intent(this, SonoService.class).setAction(ACTION_SET_SPATIAL)
+                        .putExtra(EXTRA_ON, spatial != 1);
+                b.addAction(R.drawable.ic_tile_spatial,
+                        spatial == 1 ? "关闭空间音效" : "开启空间音效",
+                        pendingIntent(this, si, REQ_NOTIF_SPATIAL));
+            }
         } else if (!connecting) {
             Intent ci = new Intent(this, SonoService.class).setAction(ACTION_CONNECT);
             b.addAction(R.drawable.ic_stat_sono, "连接耳机", pendingIntent(this, ci, REQ_NOTIF_CONNECT));

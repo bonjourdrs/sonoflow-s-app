@@ -1,8 +1,8 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
-    <string name="app_name">SonoFlow S</string>
-    <string name="widget_mini_label">SonoFlow S 迷你卡片（2×1）</string>
+    <string name="app_name">耳机控制</string>
+    <string name="widget_mini_label">耳机控制 迷你卡片（2×1）</string>
     <string name="widget_desc">查看耳机电量，切换降噪、通透和关闭</string>
-    <string name="tile_listen_label">SonoFlow 降噪</string>
-    <string name="tile_spatial_label">SonoFlow 空间音效</string>
+    <string name="tile_listen_label">降噪模式</string>
+    <string name="tile_spatial_label">空间音效</string>
 </resources>

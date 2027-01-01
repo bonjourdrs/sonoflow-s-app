@@ -22,19 +22,30 @@ public class SpatialTileService extends TileService {
         boolean connected = s.optBoolean("connected", false);
         boolean connecting = s.optBoolean("connecting", false);
         int spatial = s.optInt("spatial", -1);
-        int conn = s.optInt("connectionMode", -1);
-        int state = connected && spatial == 1 ? Tile.STATE_ACTIVE : Tile.STATE_INACTIVE;
+        JSONObject features = s.optJSONObject("features");
+        JSONObject spatialF = features == null ? null : features.optJSONObject("spatial");
+        boolean supported = spatialF == null || spatialF.optBoolean("supported", true);
+        JSONObject audioQualityF = features == null ? null : features.optJSONObject("audioQuality");
+        String qualityLabel = audioQualityF != null && audioQualityF.optBoolean("supported", false)
+                ? audioQualityF.optString("label", "") : "";
+        boolean highQualityOn = audioQualityF != null && audioQualityF.optBoolean("supported", false)
+                && s.optInt("hiRes", -1) == 1;
+        int state = connected && supported && spatial == 1 ? Tile.STATE_ACTIVE : Tile.STATE_INACTIVE;
         Log.i(TAG, "SpatialTile onStartListening connected=" + connected + " connecting=" + connecting
-                + " spatial=" + spatial + " conn=" + conn + " state=" + state);
+                + " spatial=" + spatial + " supported=" + supported + " highQualityOn=" + highQualityOn
+                + " state=" + state);
         tile.setLabel("空间音效");
         String sub;
         if (connected) {
-            sub = "SonoFlow · " + (spatial == 1 ? "开" : (spatial == 0 ? "关" : "读取中"));
-            if (conn == OneMoreProtocol.CONN_LDAC) sub += "（LDAC 开）";
+            if (!supported) sub = "耳机 · 不支持";
+            else {
+                sub = "耳机 · " + (spatial == 1 ? "开" : (spatial == 0 ? "关" : "读取中"));
+                if (highQualityOn && !qualityLabel.isEmpty()) sub += "（" + qualityLabel + " 开）";
+            }
         } else if (connecting) {
-            sub = "SonoFlow · 连接中";
+            sub = "耳机 · 连接中";
         } else {
-            sub = "SonoFlow · 未连接";
+            sub = "耳机 · 未连接";
         }
         if (Build.VERSION.SDK_INT >= 29) tile.setSubtitle(sub);
         tile.setState(state);
