@@ -209,6 +209,11 @@
     } else if (screen === 'gestures') {
       renderGestures();
     } else if (screen === 'settings') {
+      // 日志不再随每条 TX/RX 触发整页重绘，进入设置页时主动拉一次最新快照
+      var raw = bridge('getState');
+      if (raw) {
+        try { state = JSON.parse(raw); } catch (e) {}
+      }
       renderSettings();
     } else if (screen === 'home') {
       renderHome();
@@ -251,9 +256,9 @@
       chipText.textContent = '已连接 · ' + (s.deviceName || modelLabel());
     } else if (s.connecting) {
       chip.classList.add('warn');
-      chipText.textContent = '正在连接…';
+      chipText.textContent = s.deviceName ? ('正在连接 · ' + s.deviceName) : '正在连接…';
     } else {
-      chipText.textContent = '未连接 · 点击选择设备';
+      chipText.textContent = s.userDisconnected ? '已手动断开 · 点击选择耳机重连' : '未连接 · 点击选择设备';
     }
 
     $('top-title').textContent = modelLabel();
@@ -365,7 +370,7 @@
     $('row-guide-card').hidden = !featureOn('guide');
 
     var homeNote = $('home-build-note');
-    if (homeNote) homeNote.textContent = '本地直连，无需联网 · v' + (bridge('getVersion') || '1.5.0');
+    if (homeNote) homeNote.textContent = '本地直连，无需联网 · v' + (bridge('getVersion') || '1.5.1');
   }
 
   // ---------------- 设备页 ----------------
@@ -374,6 +379,7 @@
     var sub = escHtml(d.address || '');
     if (connected) sub += ' · 当前设备';
     else if (connecting) sub += ' · 正在连接…';
+    else if (d.active) sub += ' · 已连接手机';
     else if (!bonded) sub += ' · 未配对';
     return '<button class="dev-row' + (connecting ? ' connecting' : '') + '" data-address="' + escHtml(d.address || '') + '">' +
       '<div class="dev-row-main"><div class="dev-row-name">' + escHtml(d.name || '未命名设备') + '</div>' +
@@ -749,7 +755,7 @@
 
     var bn = $('build-note');
     if (bn) {
-      var ver = bridge('getVersion') || '1.5.0';
+      var ver = bridge('getVersion') || '1.5.1';
       bn.textContent = '耳机控制 v' + ver + ' · 本地直连，无需联网';
     }
 
@@ -1022,6 +1028,24 @@
     syncScreen();
     render();
     bridge('refreshBonded');
+    // 停留设置页时每秒只刷新日志文本，避免每条 TX/RX 都触发整页重绘
+    setInterval(function () {
+      if (current !== 'settings' || !state) return;
+      var raw = bridge('getState');
+      if (!raw) return;
+      try {
+        var latest = JSON.parse(raw);
+        var txt = (latest.logs || []).join('\n');
+        if (txt !== lastLogText) {
+          lastLogText = txt;
+          var pre = $('log-pre');
+          if (pre) {
+            pre.textContent = txt || '（暂无日志）';
+            pre.scrollTop = pre.scrollHeight;
+          }
+        }
+      } catch (e) {}
+    }, 1000);
   }
 
   if (document.readyState === 'loading') {

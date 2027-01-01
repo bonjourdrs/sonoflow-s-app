@@ -238,6 +238,12 @@ public class MainActivity extends Activity implements SonoController.Listener {
         c.autoConnectIfPossible();
     }
 
+    private void resumeController() {
+        SonoController c = controller;
+        if (c == null) return;
+        c.onHostResume();
+    }
+
     void requestEnableBluetooth() {
         runOnUiThread(() -> {
             try {
@@ -333,8 +339,7 @@ public class MainActivity extends Activity implements SonoController.Listener {
     protected void onResume() {
         super.onResume();
         applySystemTheme();
-        SonoController c = controller;
-        if (c != null) c.onHostResume();
+        resumeController();
     }
 
     @Override

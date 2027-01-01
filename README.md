@@ -1,7 +1,7 @@
 # 耳机控制（1MORE SonoFlow S / OPPO Enco Air4 Pro）
 
 从零实现的独立 Android 蓝牙耳机控制 App，不依赖官方 App、无需联网。
-最初为 1MORE SonoFlow S（型号 HC905S）开发，v1.5.0 起在同一个 App 内新增 OPPO Enco Air4 Pro（HeyMelody 协议）支持，包名保持 `com.doubao.sonoflow.app`，可直接覆盖升级旧版。
+最初为 1MORE SonoFlow S（型号 HC905S）开发，v1.5.0 起在同一个 App 内新增 OPPO Enco Air4 Pro（HeyMelody 协议）支持，v1.5.1 起会自动识别手机当前使用的耳机并切换控制通道；包名保持 `com.doubao.sonoflow.app`，可直接覆盖升级旧版。
 界面沿用「麦当劳薯条」红黄主题，并跟随系统明暗切换。
 
 ## 支持范围与下载
@@ -17,7 +17,8 @@
 
 | 模块 | 说明 |
 | --- | --- |
-| 设备识别 | 按设备名或已保存的匹配记录自动选择 1MORE 或 HeyMelody（OPPO / 一加 / realme）协议；设备页优先列出支持的耳机 |
+| 设备自动识别 | 自动读取手机当前已连接音频（A2DP/HEADSET）的耳机，并在 1MORE / OPPO 之间自动切换控制通道；监听系统蓝牙音频连接、断开与媒体输出切换广播，切换耳机或耳机重新连上手机后无需手动进设备页点选。首次使用没有历史记录时，若仅有一副受支持的已配对耳机会直接自动连接；设备页按设备名或已保存记录自动匹配协议，并标记「已连接手机」的设备 |
+| 自动重连 | 全新打开 App、耳机重新连接手机或手机音频切换到另一副受支持耳机时自动接管；在界面/通知里手动断开后，本次后台服务存活期间保持断开并在主页提示，直到用户再次主动连接，重启 App/服务后恢复自动接管；自动连接刚建立即被断开时冷却约 30 秒再自动试一次，避免反复弹提示 |
 | 自动退出 | 连续 5 分钟未连接耳机时自动关闭 App 并停止后台服务；重新连接后计时清零 |
 | 连接信息 | 设备名、型号、MAC、固件版本、连接状态、电量、当前降噪/连接模式/音效、调试日志（十六进制收发记录） |
 | 桌面小组件 | 2×1 迷你卡片：显示型号、电量与降噪 / 通透 / 关闭三档，桌面直接点按控制 |
@@ -60,7 +61,8 @@
 
 v1.5.0 重构后，协议差异与界面渲染分离，避免在前端继续堆叠 `if (OPPO)` 分支：
 
-- **`DeviceProfile.java`（新增）**：唯一的设备能力配置中心。按 1MORE / HeyMelody 生成统一的 `Features`，包含电量展示样式、降噪子档、空间模式、高清音频类型与名称、音效样式与标题、双设备与企业列表、耳机操控、查找耳机、个性化降噪、佩戴检测、按键指引以及产品图。机型私有的触摸操控支持掩码与可选功能列表也集中在此。
+- **`HeadsetSelector.java`（新增）**：纯 Java 的耳机自动识别/选择策略，按「当前音频设备 > 上次连接且仍配对设备 > 唯一受支持配对设备」选择，且按名称排除 OPPO 手表/手机/平板（含 Pad Air）等非耳机设备。
+- **`DeviceProfile.java`**：唯一的设备能力配置中心。按 1MORE / HeyMelody 生成统一的 `Features`，包含电量展示样式、降噪子档、空间模式、高清音频类型与名称、音效样式与标题、双设备与企业列表、耳机操控、查找耳机、个性化降噪、佩戴检测、按键指引以及产品图。机型私有的触摸操控支持掩码与可选功能列表也集中在此。
 - **状态 JSON 的 `features` 字段**：控制器每次推送状态都附带能力集合（例如 `features.spatial = {supported, modes}`、`features.audioQuality = {supported, type, label, conflictsWithSpatial}`、`features.equalizer = {presets, style, label, custom}`）。小组件、磁贴、通知、WebView 统一读取能力，而不是按协议平台判断。
 - **通用控制入口**：`setListenMode`、`setAncLevel`、`setSpatialMode`、`setGameMode`、`setHighQualityAudio`（1MORE 映射为 LDAC，OPPO 映射为 Hi-Res 模式）、`setPreset`、`setDualDevice`、`setFindEarbuds`、`setGesture` 等为跨机型统一接口；协议专属逻辑封装在 `SonoController` 内部，不再暴露给前端。
 - **前端 `app.js`**：完全移除 `isHm()` 平台分支，所有页面、行显隐、开关可用性、当前值均根据 `state.features` 渲染；协议差异只保留在后端 `DeviceProfile` 与控制器协议方法中。
@@ -95,7 +97,7 @@ v1.5.0 重构后，协议差异与界面渲染分离，避免在前端继续堆�
 
 ```bash
 ./build.sh
-# 输出 HeadsetControl-v1.5.0.apk（若不存在 keystore 会自动生成 sonoflow.keystore）
+# 输出 HeadsetControl-v1.5.1.apk（若不存在 keystore 会自动生成 sonoflow.keystore）
 ```
 
 运行前需设置 `JDK17`（或 `JAVA_HOME`）指向 JDK 17，以及 `ANDROID_SDK`（或 `ANDROID_HOME`）指向 Android SDK；可选 `ANDROID_PLATFORM`（默认 android-33）、`BUILD_TOOLS_VERSION`（默认 33.0.2）。
@@ -108,27 +110,30 @@ $JDK17/bin/javac -d build/test-out \
   src/com/doubao/sonoflow/app/OneMoreProtocol.java \
   src/com/doubao/sonoflow/app/HeyMelodyProtocol.java \
   src/com/doubao/sonoflow/app/DeviceProfile.java \
+  src/com/doubao/sonoflow/app/HeadsetSelector.java \
   test/com/doubao/sonoflow/app/ProtocolCheck.java \
   test/com/doubao/sonoflow/app/FrameParserCheck.java \
   test/com/doubao/sonoflow/app/HeyMelodyProtocolCheck.java \
-  test/com/doubao/sonoflow/app/DeviceProfileCheck.java
+  test/com/doubao/sonoflow/app/DeviceProfileCheck.java \
+  test/com/doubao/sonoflow/app/HeadsetSelectorCheck.java
 $JDK17/bin/java -cp build/test-out com.doubao.sonoflow.app.ProtocolCheck
 $JDK17/bin/java -cp build/test-out com.doubao.sonoflow.app.FrameParserCheck
 $JDK17/bin/java -cp build/test-out com.doubao.sonoflow.app.HeyMelodyProtocolCheck
 $JDK17/bin/java -cp build/test-out com.doubao.sonoflow.app.DeviceProfileCheck
+$JDK17/bin/java -cp build/test-out com.doubao.sonoflow.app.HeadsetSelectorCheck
 ```
 
 ## 使用说明
 
 1. 安装 APK，授予「附近的设备」权限（Android 11 及以下为位置权限）。
-2. 首次使用：在系统蓝牙中配对耳机（1MORE SonoFlow S 或 OPPO Enco Air4 Pro），回到 App 的「选择设备」页点选已配对设备；支持自动识别设备协议。
+2. 耳机先在系统蓝牙中配对并连接手机，再打开 App：会自动识别手机当前音频耳机并连接控制通道；没有历史记录且只有一副受支持耳机时也会直接自动连接。若有多副耳机同时配对且都未连接手机，才需要在「选择设备」页点选一次，之后切换耳机或重新连接都会自动接管。
 3. 连接成功后自动进入主页，界面按耳机型号显示对应控件（三电量 / 降噪子档 / Hi-Res / 大师调音等只在 OPPO 耳机连接时出现）。
 4. 权限说明：仅申请蓝牙相关权限、Android 13+ 通知权限、前台服务权限及（Android 11 及以下的）定位权限；**不申请 INTERNET 权限**，无任何网络访问。若误点拒绝蓝牙权限，弹窗可一键跳转到应用设置页重新开启。
 5. 后台控制：打开 App 后会自动启动前台服务并保持耳机控制连接，顶部通知显示电量和当前模式。App 退到后台/桌面也能用卡片和磁贴控制；在通知里点「停止后台」会断开连接并退出前台服务。
 6. 桌面小组件：桌面长按空白 → 卡片/卡片中心 → 搜索「耳机控制」，添加 2×1 迷你卡片；点具体按钮直接切换降噪 / 通透 / 关闭，点卡片空白处打开 App。
 7. 快捷设置磁贴：控制中心编辑 → 添加「降噪模式 / 空间音效」。降噪磁贴按 降噪 → 通透 → 关闭 循环；磁贴不要求 App 已在前台。
 8. 连续 5 分钟未连接耳机，App 会自动退出并停止后台服务；重新连接后重新计时。
-9. 所有控制指令均在耳机确认后才更新界面状态；耳机拒绝或无响应时界面保持原值并自动回读设备真实状态。
+9. 降噪 / 通透 / 关闭切换点击后在界面立即高亮，再等耳机确认；连续快速切换会合并队列、插队优先下发并跳过排队中的延迟回读，只保留最新一次模式；耳机拒绝、超时或连接断开时回滚到最后一次确认值并回读设备真实状态。其他开关类控制指令仍在耳机确认后才更新界面状态。
 
 ## 已知限制
 
@@ -136,6 +141,7 @@ $JDK17/bin/java -cp build/test-out com.doubao.sonoflow.app.DeviceProfileCheck
 - **OPPO 官方 App 部分功能未实现**：为保持完全离线且避免依赖官方云端/账号，贴合度检测、个性化主题、固件升级、实验室功能、AI 翻译等未纳入；耳机是否支持某个开关由设备在 `010D` 中实际报告为准，未报告的能力不会在界面显示。
 - 1MORE SonoFlow S 已在 Android 16（ColorOS 16）真机验证：连接、电量、降噪/通透切换、空间音效、风格音效、EQ 读取、桌面 2×1 卡片、降噪磁贴与通知动作。
 - LDAC 需要在系统蓝牙设置中同时开启 LDAC 编码；App 只负责向耳机发送 `006B=2` 通知耳机切换。切换连接模式时耳机会重启蓝牙链路并短暂断连，属耳机硬件行为，恢复后 App 会自动重连。
+- v1.5.1 的自动识别/自动切换使用 Android 公开的 A2DP/HEADSET 已连接设备查询、蓝牙音频/ACL 连接与断开广播，以及系统 A2DP 媒体输出切换广播（非公开 SDK 常量，动态注册监听）；Android 13+ 使用 `RECEIVER_EXPORTED` 注册才能收到蓝牙系统服务发出的高权限广播。已通过纯 JVM 选择策略自检与编译检查，但尚未在真实手机（尤其 ColorOS 双连接切换）上完成实测。若系统限制后台广播或未上报耳机音频连接状态，首次仍可能需要在设备页点选一次，之后打开 App 会按已保存设备自动连接。降噪乐观更新、插队与连续点击合并只改变了本地状态提交和任务排队时机，仍需真机确认与 OPPO 耳机固件应答时序一致。
 - ColorOS 的卡片中心预览可能只显示应用图标，实际添加到桌面后为正常卡片；如系统省电策略限制后台，请将本应用电池策略设为「允许后台高耗电」并锁定最近任务。
 - 桌面卡片/磁贴/通知依赖前台服务，通知栏会有一条低优先级常驻通知（Android 13+ 需允许通知权限）；停止后台后点击卡片或磁贴会自动重新拉起服务，不需要 App 界面保持运行。
 - 按键指引仅适用于 1MORE SonoFlow 系列；OPPO 耳机不显示该页面。

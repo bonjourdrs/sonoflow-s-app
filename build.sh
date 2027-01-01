@@ -16,7 +16,7 @@ BT="$SDK/build-tools/$BUILD_TOOLS_VERSION"
 [ -f "$AJAR" ] || die "缺少 Android 平台：$AJAR"
 [ -x "$BT/aapt2" ] || die "缺少 build-tools：$BT"
 
-VERSION="1.5.0"
+VERSION="1.5.1"
 OUT_NAME="HeadsetControl-v${VERSION}.apk"
 KEYSTORE="${SONO_KEYSTORE:-sonoflow.keystore}"
 KEY_ALIAS="${SONO_KEY_ALIAS:-sonoflow}"

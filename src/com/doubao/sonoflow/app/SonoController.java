@@ -2,8 +2,11 @@ package com.doubao.sonoflow.app;
 
 import android.Manifest;
 import android.annotation.SuppressLint;
+import android.bluetooth.BluetoothA2dp;
 import android.bluetooth.BluetoothAdapter;
 import android.bluetooth.BluetoothDevice;
+import android.bluetooth.BluetoothManager;
+import android.bluetooth.BluetoothProfile;
 import android.bluetooth.BluetoothSocket;
 import android.content.BroadcastReceiver;
 import android.content.ClipData;
@@ -31,11 +34,13 @@ import java.util.ArrayList;
 import java.util.Iterator;
 import java.util.List;
 import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.LinkedBlockingDeque;
 import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicReference;
@@ -64,6 +69,9 @@ final class SonoController {
     private static final int HM_TIMEOUT_MS = 1600;
     private static final String PREFS = "sonoflow";
     private static final String KEY_LAST_ADDRESS = "last_address";
+    // 非公开 SDK 常量，但系统 A2DP 服务会发送该广播，动态注册可收到；收不到时仍由 A2DP 连接广播兜底
+    private static final String ACTION_A2DP_ACTIVE_DEVICE_CHANGED =
+            "android.bluetooth.a2dp.profile.action.ACTIVE_DEVICE_CHANGED";
 
     private static final int MAX_LOGS = 120;
     private static final int CONNECT_RETRY_GAP_MS = 700;
@@ -71,11 +79,13 @@ final class SonoController {
     private static final int REPLY_TIMEOUT_MS = 1500;
     private static final int READBACK_DELAY_MS = 250;
     private static final int BATTERY_POLL_MS = 20000;
+    private static final int AUTO_FAIL_COOLDOWN_MS = 30000;
 
     private final Context context;
     private final Listener listener;
     private final Handler mainHandler = new Handler(Looper.getMainLooper());
     private final BluetoothAdapter adapter;
+    private final BluetoothManager bluetoothManager;
     private final SharedPreferences prefs;
     private final Object lock = new Object();
     private final AtomicBoolean stateNotifyPending = new AtomicBoolean(false);
@@ -91,7 +101,15 @@ final class SonoController {
     private volatile int generation = 0;
     private volatile boolean userDisconnected = false;
     private volatile Runnable reconnectRunnable;
-    private volatile Runnable aclReconnectRunnable;
+    private volatile Runnable autoDetectRunnable;
+    private volatile Runnable autoRetryRunnable;
+    private String pinnedManualAddress = "";
+    private long lastAutoFailAtMs = 0;
+    private String lastAutoFailAddress = "";
+    private long lastSwitchToastAtMs = 0;
+    private String lastSwitchToastAddress = "";
+    private final LinkedHashSet<String> activeAudioCache = new LinkedHashSet<>();
+    private String preferredActiveAddress = "";
     private volatile long connectedAtMs = 0;
     private Thread readerThread;
 
@@ -114,6 +132,11 @@ final class SonoController {
     private final ArrayDeque<String> logs = new ArrayDeque<>();
     private int seq = 0;
     private String pendingBondAddress = null;
+    private int listenSeq = 0;
+    private boolean listenSyncPending = false;
+    private int confirmedListenMode = -1;
+    private int confirmedAncLevel = -1;
+    private volatile int ancPrioritySeq = 0;
 
     // ---- OPPO / HeyMelody 状态（同样由 lock 保护）----
     private int family = FAMILY_ONEMORE;
@@ -148,7 +171,7 @@ final class SonoController {
     };
 
     // ---- 队列 ----
-    private final LinkedBlockingQueue<Task> tasks = new LinkedBlockingQueue<>();
+    private final LinkedBlockingDeque<Task> tasks = new LinkedBlockingDeque<>();
     private final LinkedBlockingQueue<OneMoreProtocol.Frame> incoming = new LinkedBlockingQueue<>();
     private boolean receiverRegistered = false;
 
@@ -157,8 +180,10 @@ final class SonoController {
         this.listener = listener;
         this.prefs = this.context.getSharedPreferences(PREFS, Context.MODE_PRIVATE);
         this.adapter = BluetoothAdapter.getDefaultAdapter();
+        this.bluetoothManager = (BluetoothManager) this.context.getSystemService(Context.BLUETOOTH_SERVICE);
         registerBleReceiver();
         refreshBonded();
+        refreshActiveAudioCache();
         Thread worker = new Thread(this::workerLoop, "sono-worker");
         worker.setDaemon(true);
         worker.start();
@@ -187,6 +212,8 @@ final class SonoController {
         incoming.clear();
         unregisterBleReceiver();
         mainHandler.removeCallbacksAndMessages(null);
+        autoDetectRunnable = null;
+        autoRetryRunnable = null;
     }
 
     boolean hasConnectPermission() {
@@ -215,29 +242,262 @@ final class SonoController {
     }
 
     void autoConnectIfPossible() {
-        if (connected || connecting || userDisconnected) return;
-        connectSavedInternal();
+        if (connected || connecting || shutDown || userDisconnected) return;
+        refreshActiveAudioCache();
+        String active = findActiveSupportedAudioAddress();
+        if (active != null) {
+            if (isAutoRetryCoolingDown(active)) return;
+            log("检测到手机当前音频设备，自动连接 " + active);
+            connectInternal(active, false, false);
+            return;
+        }
+        connectSavedInternal(true);
     }
 
-    /** 用户从小组件/磁贴/通知主动点按控制时使用：即使是手动断开后的状态也重新连接已保存设备。 */
+    /** 用户从小组件/磁贴/通知主动点按控制时使用：即使是手动断开后的状态也重新连接当前可用耳机。 */
     boolean forceConnectSaved() {
         if (connected || connecting) return true;
-        return connectSavedInternal();
+        synchronized (lock) {
+            userDisconnected = false;
+            pinnedManualAddress = "";
+        }
+        return connectSavedInternal(false);
     }
 
-    private boolean connectSavedInternal() {
+    private boolean connectSavedInternal(boolean auto) {
         if (adapter == null || !hasConnectPermission()) return false;
-        String addr = prefs.getString(KEY_LAST_ADDRESS, "");
-        if (addr == null || addr.isEmpty()) return false;
         try {
             if (!adapter.isEnabled()) return false;
-            BluetoothDevice d = adapter.getRemoteDevice(addr);
-            if (d.getBondState() != BluetoothDevice.BOND_BONDED) return false;
-            connect(addr);
-            return true;
         } catch (Exception e) {
             return false;
         }
+        String addr = pickAutoConnectAddress();
+        if (addr == null || addr.isEmpty()) return false;
+        if (!isBondedAddress(addr)) return false;
+        if (!isSupportedAddress(addr)) return false;
+        if (auto && isAutoRetryCoolingDown(addr)) return false;
+        return connectInternal(addr, false, false);
+    }
+
+    /** 优先当前正在使用的音频设备，其次上次连接设备，首次使用且仅有一副支持耳机时直接选中。 */
+    private String pickAutoConnectAddress() {
+        refreshBonded();
+        refreshActiveAudioCache();
+        String active = findActiveSupportedAudioAddress();
+        String saved = prefs.getString(KEY_LAST_ADDRESS, "");
+        boolean savedBonded = false;
+        Map<String, String> snapshot;
+        boolean savedSupported = saved != null && !saved.isEmpty() && isSupportedAddress(saved);
+        synchronized (lock) {
+            if (savedSupported) {
+                savedBonded = HeadsetSelector.containsIgnoreCase(bondedMap.keySet(), saved);
+            }
+            snapshot = new LinkedHashMap<>(bondedMap);
+        }
+        return HeadsetSelector.chooseAutoAddress(active, savedSupported ? saved : "",
+                savedBonded, snapshot, knownProtocolAddresses());
+    }
+
+    private java.util.Set<String> knownProtocolAddresses() {
+        java.util.Set<String> out = new java.util.HashSet<>();
+        try {
+            for (String key : prefs.getAll().keySet()) {
+                if (key != null && key.startsWith("proto_") && key.length() > 6) {
+                    out.add(key.substring(6).toUpperCase(Locale.ROOT));
+                }
+            }
+        } catch (Exception ignored) {
+        }
+        return out;
+    }
+
+    /** 查询当前连接手机 A2DP / HEADSET 的地址；仅在事件或显式刷新时调用，避免状态推送时卡主线程。 */
+    private LinkedHashSet<String> queryConnectedAudioAddresses() {
+        LinkedHashSet<String> out = new LinkedHashSet<>();
+        if (bluetoothManager == null || adapter == null || !hasConnectPermission()) return out;
+        try {
+            if (!adapter.isEnabled()) return out;
+        } catch (Exception e) {
+            return out;
+        }
+        int[] profiles = {BluetoothProfile.A2DP, BluetoothProfile.HEADSET};
+        for (int profile : profiles) {
+            try {
+                List<BluetoothDevice> list = bluetoothManager.getConnectedDevices(profile);
+                if (list == null) continue;
+                for (BluetoothDevice d : list) {
+                    if (d == null) continue;
+                    String a = d.getAddress();
+                    if (a != null && !a.isEmpty()) out.add(a);
+                }
+            } catch (Exception ignored) {
+                // 个别系统不支持查询该 profile 时忽略，继续尝试其他方式
+            }
+        }
+        return out;
+    }
+
+    private void refreshActiveAudioCache() {
+        LinkedHashSet<String> fresh = queryConnectedAudioAddresses();
+        synchronized (lock) {
+            activeAudioCache.clear();
+            activeAudioCache.addAll(fresh);
+        }
+    }
+
+    private LinkedHashSet<String> activeAudioSnapshot() {
+        synchronized (lock) {
+            return new LinkedHashSet<>(activeAudioCache);
+        }
+    }
+
+    private boolean isBondedAddress(String address) {
+        if (address == null || address.isEmpty() || adapter == null) return false;
+        try {
+            BluetoothDevice d = adapter.getRemoteDevice(address);
+            return d.getBondState() == BluetoothDevice.BOND_BONDED;
+        } catch (Exception e) {
+            return false;
+        }
+    }
+
+    private String findActiveSupportedAudioAddress() {
+        LinkedHashSet<String> active;
+        String current;
+        String preferred;
+        synchronized (lock) {
+            active = new LinkedHashSet<>(activeAudioCache);
+            current = deviceAddress;
+            preferred = preferredActiveAddress;
+        }
+        if (active.isEmpty()) return null;
+        if (preferred != null && !preferred.isEmpty() && HeadsetSelector.containsIgnoreCase(active, preferred)
+                && isSupportedAddress(preferred) && isBondedAddress(preferred)) {
+            return preferred;
+        }
+        if (current != null && !current.isEmpty() && HeadsetSelector.containsIgnoreCase(active, current)
+                && isSupportedAddress(current) && isBondedAddress(current)) {
+            return current;
+        }
+        String saved = prefs.getString(KEY_LAST_ADDRESS, "");
+        if (saved != null && !saved.isEmpty() && HeadsetSelector.containsIgnoreCase(active, saved)
+                && isSupportedAddress(saved) && isBondedAddress(saved)) {
+            return saved;
+        }
+        for (String a : active) {
+            if (isSupportedAddress(a) && isBondedAddress(a)) return a;
+        }
+        return null;
+    }
+
+    private boolean isSupportedAddress(String address) {
+        if (address == null || address.isEmpty()) return false;
+        try {
+            String proto = prefs.getString(protoPrefKey(address), "");
+            if ("heymelody".equals(proto) || "onemore".equals(proto)) return true;
+            if (adapter == null) return false;
+            BluetoothDevice d = adapter.getRemoteDevice(address);
+            return HeadsetSelector.isSupportedName(d.getName());
+        } catch (Exception e) {
+            return false;
+        }
+    }
+
+    private boolean isSupportedDevice(BluetoothDevice d) {
+        if (d == null) return false;
+        try {
+            return isSupportedAddress(d.getAddress());
+        } catch (Exception e) {
+            return false;
+        }
+    }
+
+    private boolean isAutoRetryCoolingDown(String address) {
+        synchronized (lock) {
+            return address != null && address.length() > 0
+                    && address.equalsIgnoreCase(lastAutoFailAddress)
+                    && lastAutoFailAtMs > 0
+                    && SystemClock.elapsedRealtime() - lastAutoFailAtMs < AUTO_FAIL_COOLDOWN_MS;
+        }
+    }
+
+    private void recordAutoShortLivedFailureLocked() {
+        lastAutoFailAtMs = SystemClock.elapsedRealtime();
+        lastAutoFailAddress = deviceAddress;
+        pinnedManualAddress = "";
+    }
+
+    /** 延迟检查当前真正连接手机音频的耳机，避免 ACL/A2DP 广播先后到达造成误判。 */
+    private void scheduleAutoSelectActive(String reason, String eventAddress, boolean preferEvent, long delayMs) {
+        if (shutDown) return;
+        if (autoDetectRunnable != null) mainHandler.removeCallbacks(autoDetectRunnable);
+        final String why = reason;
+        final String eventAddr = eventAddress;
+        final boolean prefer = preferEvent;
+        final int expectedGen = generation;
+        autoDetectRunnable = new Runnable() {
+            @Override
+            public void run() {
+                autoDetectRunnable = null;
+                autoSelectActiveHeadset(why, eventAddr, prefer, expectedGen);
+            }
+        };
+        mainHandler.postDelayed(autoDetectRunnable, delayMs);
+    }
+
+    private void autoSelectActiveHeadset(String reason, String eventAddress, boolean preferEvent, int expectedGen) {
+        if (shutDown) return;
+        refreshActiveAudioCache();
+        String active = null;
+        if (preferEvent && eventAddress != null && !eventAddress.isEmpty()
+                && isSupportedAddress(eventAddress)) {
+            // 手机音频刚切换到新耳机时，旧耳机可能短暂仍在已连接列表中，先采用本次事件设备
+            active = eventAddress;
+        }
+        if (active == null) active = findActiveSupportedAudioAddress();
+        if (active == null && eventAddress != null && !eventAddress.isEmpty()
+                && isSupportedAddress(eventAddress)) {
+            active = eventAddress;
+        }
+        if (active == null) return;
+        if (!isBondedAddress(active)) return;
+
+        boolean showToast = false;
+        String targetName = active;
+        synchronized (lock) {
+            if (generation != expectedGen) return; // 已被新的连接/断开操作取代
+            if (userDisconnected) return;          // 用户手动断开后，自动广播不偷偷重连
+            if (connected && active.equalsIgnoreCase(deviceAddress)) return;
+            if (connecting && active.equalsIgnoreCase(deviceAddress)) return;
+            if ("系统媒体输出已切换".equals(reason) && !pinnedManualAddress.isEmpty()
+                    && !active.equalsIgnoreCase(pinnedManualAddress)) {
+                // 只有系统媒体输出真正切走才解除手动选择保护；普通音频连接广播不打断用户刚选的耳机
+                pinnedManualAddress = "";
+            }
+            if (!pinnedManualAddress.isEmpty() && (connected || connecting)
+                    && pinnedManualAddress.equalsIgnoreCase(deviceAddress)
+                    && !active.equalsIgnoreCase(pinnedManualAddress)) {
+                return;
+            }
+            if (isAutoRetryCoolingDown(active)) return;
+            long now = SystemClock.elapsedRealtime();
+            showToast = connected && !active.equalsIgnoreCase(deviceAddress)
+                    && !(active.equalsIgnoreCase(lastSwitchToastAddress)
+                    && now - lastSwitchToastAtMs < 10000);
+            if (showToast) {
+                lastSwitchToastAtMs = now;
+                lastSwitchToastAddress = active;
+            }
+        }
+        try {
+            BluetoothDevice d = adapter == null ? null : adapter.getRemoteDevice(active);
+            String n = d == null ? null : d.getName();
+            if (n != null && !n.trim().isEmpty()) targetName = n;
+        } catch (Exception ignored) {
+        }
+        log("自动识别到当前耳机 " + targetName + "（" + reason + "），切换控制通道");
+        if (showToast) toast("已识别到 " + targetName + "，正在切换…");
+        connectInternal(active, true, false);
     }
 
     boolean isConnectedNow() {
@@ -285,6 +545,10 @@ final class SonoController {
     }
 
     private void resetHmStateLocked() {
+        listenSeq++;
+        listenSyncPending = false;
+        confirmedListenMode = -1;
+        confirmedAncLevel = -1;
         hmSeq = 0;
         hmProductId = "";
         hmModel = "";
@@ -372,6 +636,8 @@ final class SonoController {
             listenMode = 1;
             ancLevel = idx;
         }
+        confirmedListenMode = listenMode;
+        confirmedAncLevel = ancLevel;
     }
 
     private void applyHmEqCurrentLocked(int id) {
@@ -394,21 +660,25 @@ final class SonoController {
     }
 
     void connect(String address) {
-        if (address == null || address.isEmpty()) return;
+        connectInternal(address, false, true);
+    }
+
+    private boolean connectInternal(String address, boolean allowReplaceConnecting, boolean manual) {
+        if (address == null || address.isEmpty()) return false;
         if (adapter == null) {
             toast("此设备不支持蓝牙");
-            return;
+            return false;
         }
         if (!hasConnectPermission()) {
             toast("缺少蓝牙权限，请先授权");
-            return;
+            return false;
         }
         BluetoothDevice dev;
         try {
             dev = adapter.getRemoteDevice(address);
         } catch (Exception e) {
             toast("设备地址无效");
-            return;
+            return false;
         }
         try {
             if (adapter.isDiscovering()) adapter.cancelDiscovery();
@@ -419,19 +689,22 @@ final class SonoController {
             name = dev.getName();
         } catch (Exception ignored) {
         }
-        synchronized (lock) {
-            if (connecting) {
-                toast("正在连接中，请稍候…");
-                return;
-            }
-        }
         BluetoothSocket old;
         BluetoothSocket oldConnecting;
         int myGen;
+        String displayName;
         synchronized (lock) {
-            if (connecting) {
-                toast("正在连接中，请稍候…");
-                return;
+            if (!manual && userDisconnected) return false; // 自动路径绝不覆盖用户手动断开
+            if (connecting && !allowReplaceConnecting) {
+                if (manual) toast("正在连接中，请稍候…");
+                return false;
+            }
+            if (manual) {
+                pinnedManualAddress = address;
+                lastAutoFailAtMs = 0;
+                lastAutoFailAddress = "";
+            } else if (!address.equalsIgnoreCase(pinnedManualAddress)) {
+                pinnedManualAddress = "";
             }
             int resolvedFamily = resolveFamilyLocked(address, name);
             myGen = ++generation;
@@ -446,6 +719,7 @@ final class SonoController {
             deviceAddress = address;
             deviceName = (name != null && !name.isEmpty()) ? name
                     : (resolvedFamily == FAMILY_HEYMELODY ? "OPPO 耳机" : "1MORE SonoFlow S");
+            displayName = deviceName;
             lastError = "";
             connectStage = "正在准备连接…";
             battery = -1;
@@ -461,16 +735,18 @@ final class SonoController {
             scanning = false;
             seq = 0;
             userDisconnected = false;
+            // 连接判定、状态修改与队列清空在同一把锁内完成，避免与断开/自动任务交错
+            tasks.clear();
+            incoming.clear();
+            tasks.offer(Task.connect(address, myGen));
         }
         closeQuietly(old);
         closeQuietly(oldConnecting);
         cancelPendingReconnect();
-        tasks.clear();
-        incoming.clear();
-        prefs.edit().putString(KEY_LAST_ADDRESS, address).apply();
-        log("准备连接 " + deviceName + " (" + address + ")");
+        cancelPendingAutoRetry();
+        log("准备连接 " + displayName + " (" + address + ")");
         notifyState();
-        tasks.offer(Task.connect(address, myGen));
+        return true;
     }
 
     void disconnect() {
@@ -505,13 +781,19 @@ final class SonoController {
             resetHmStateLocked();
             lastError = "";
             connectStage = "";
+            pinnedManualAddress = "";
+            if (notify) userDisconnected = true; // 手动断开：禁止任何自动路径重连
+            tasks.clear();
+            incoming.clear();
+            if (autoDetectRunnable != null) {
+                mainHandler.removeCallbacks(autoDetectRunnable);
+                autoDetectRunnable = null;
+            }
         }
         closeQuietly(s);
         closeQuietly(cs);
-        if (notify) userDisconnected = true; // 手动断开：禁止回调里已开始执行的自动重连
         cancelPendingReconnect(); // 用户手动断开 / 关闭：取消尚未触发的自动重连
-        tasks.clear();
-        incoming.clear();
+        cancelPendingAutoRetry();
         if (notify) {
             log("已断开连接");
             notifyState();
@@ -522,9 +804,25 @@ final class SonoController {
         Runnable r = reconnectRunnable;
         reconnectRunnable = null;
         if (r != null) mainHandler.removeCallbacks(r);
-        Runnable ar = aclReconnectRunnable;
-        aclReconnectRunnable = null;
-        if (ar != null) mainHandler.removeCallbacks(ar);
+    }
+
+    private void cancelPendingAutoRetry() {
+        Runnable r = autoRetryRunnable;
+        autoRetryRunnable = null;
+        if (r != null) mainHandler.removeCallbacks(r);
+    }
+
+    /** 连接刚建立就被耳机断开（多被官方 App 占用）时，冷却结束后再自动试一次。 */
+    private void scheduleAutoRetryAfterCooldown() {
+        if (shutDown) return;
+        cancelPendingAutoRetry();
+        Runnable r = () -> {
+            autoRetryRunnable = null;
+            if (shutDown || connected || connecting || userDisconnected) return;
+            autoConnectIfPossible();
+        };
+        autoRetryRunnable = r;
+        mainHandler.postDelayed(r, AUTO_FAIL_COOLDOWN_MS + 250);
     }
 
     void refreshAll() {
@@ -556,12 +854,14 @@ final class SonoController {
 
     void refreshBondedAndNotify() {
         refreshBonded();
+        refreshActiveAudioCache();
         notifyState();
     }
 
-    /** App 回到前台（含从系统设置/权限页返回）：刷新已配对列表与蓝牙状态，必要时自动连接已保存设备。 */
+    /** App 回到前台（含从系统设置/权限页返回）：刷新已配对列表与蓝牙状态，必要时自动连接已保存/当前设备。 */
     void onHostResume() {
         refreshBonded();
+        refreshActiveAudioCache();
         notifyState();
         if (!connected && !connecting && !userDisconnected) autoConnectIfPossible();
     }
@@ -696,31 +996,62 @@ final class SonoController {
             return;
         }
         if (!requireConnected()) return;
-        if (isHmFamily()) {
+        final boolean hm = isHmFamily();
+        final int token;
+        synchronized (lock) {
+            if (hm) {
+                // 子档下点「降噪」仍要下发普通 ANC，以退出深度/智能等子档
+                if (listenMode == mode && ancLevel < 0) return;
+            } else if (listenMode == mode) {
+                return;
+            }
+            token = ++listenSeq;
+            listenMode = mode;
+            if (hm) ancLevel = -1;
+            listenSyncPending = true;
+        }
+        // 先在界面立即响应，再等耳机确认；拒绝、超时或断开时回滚
+        notifyState();
+        Task t;
+        if (hm) {
             final int index = mode == 1 ? HeyMelodyProtocol.ANC_ON
                     : (mode == 3 ? HeyMelodyProtocol.ANC_TRANSPARENCY : HeyMelodyProtocol.ANC_OFF);
-            Task hm = makeWrite(HeyMelodyProtocol.CMD_SET_ANC, HeyMelodyProtocol.setAnc(index), "切换降噪模式",
+            t = makeWrite(HeyMelodyProtocol.CMD_SET_ANC, HeyMelodyProtocol.setAnc(index), "切换降噪模式",
                     HM_TIMEOUT_MS, new int[]{HeyMelodyProtocol.CMD_ANC});
-            hm.onAck = () -> {
-                synchronized (lock) {
-                    listenMode = mode;
-                    if (mode != 1) ancLevel = -1;
-                }
-                notifyState();
-            };
-            tasks.offer(hm);
-            return;
+        } else {
+            t = makeWrite(OneMoreProtocol.CMD_SET_LISTEN_MODE, new byte[]{(byte) mode}, "切换降噪模式",
+                    REPLY_TIMEOUT_MS, new int[]{OneMoreProtocol.CMD_GET_LISTEN_MODE});
         }
-        Task t = makeWrite(OneMoreProtocol.CMD_SET_LISTEN_MODE, new byte[]{(byte) mode}, "切换降噪模式",
-                REPLY_TIMEOUT_MS, new int[]{OneMoreProtocol.CMD_GET_LISTEN_MODE});
-        // 等耳机确认成功（ack=1）后再提交本地状态，避免拒绝/超时造成界面与设备不一致
+        t.coalesceKey = "anc";
         t.onAck = () -> {
+            boolean applied = false;
             synchronized (lock) {
-                listenMode = mode;
+                // 即使已是旧 token，耳机确实执行了这次写，也要记为“最后确认值”，供后续失败回滚
+                confirmedListenMode = mode;
+                if (hm) confirmedAncLevel = -1;
+                if (token == listenSeq) {
+                    listenMode = mode;
+                    if (hm) ancLevel = -1;
+                    listenSyncPending = false;
+                    applied = true;
+                }
             }
-            notifyState();
+            if (applied) notifyState();
         };
-        tasks.offer(t);
+        t.onFail = () -> {
+            boolean rolledBack = false;
+            synchronized (lock) {
+                if (token == listenSeq) {
+                    // 回滚到耳机最后确认过的模式，而不是上一次未确认的乐观中间态
+                    listenMode = confirmedListenMode;
+                    if (hm) ancLevel = confirmedAncLevel;
+                    listenSyncPending = false;
+                    rolledBack = true;
+                }
+            }
+            if (rolledBack) notifyState();
+        };
+        enqueueListenTask(t, hm);
     }
 
     /** 通用连接模式入口：1MORE 直接写连接模式，OPPO 映射到 Hi-Res / 游戏模式。 */
@@ -844,16 +1175,45 @@ final class SonoController {
         }
         if (!requireConnected()) return;
         if (!isHmFamily()) return;
+        final int token;
+        synchronized (lock) {
+            if (listenMode == 1 && ancLevel == level) return;
+            token = ++listenSeq;
+            listenMode = 1;
+            ancLevel = level;
+            listenSyncPending = true;
+        }
+        notifyState();
         Task t = makeWrite(HeyMelodyProtocol.CMD_SET_ANC, HeyMelodyProtocol.setAnc(level),
                 "切换至" + ancLevelName(level), HM_TIMEOUT_MS, new int[]{HeyMelodyProtocol.CMD_ANC});
+        t.coalesceKey = "anc";
         t.onAck = () -> {
+            boolean applied = false;
             synchronized (lock) {
-                listenMode = 1;
-                ancLevel = level;
+                confirmedListenMode = 1;
+                confirmedAncLevel = level;
+                if (token == listenSeq) {
+                    listenMode = 1;
+                    ancLevel = level;
+                    listenSyncPending = false;
+                    applied = true;
+                }
             }
-            notifyState();
+            if (applied) notifyState();
         };
-        tasks.offer(t);
+        t.onFail = () -> {
+            boolean rolledBack = false;
+            synchronized (lock) {
+                if (token == listenSeq) {
+                    listenMode = confirmedListenMode;
+                    ancLevel = confirmedAncLevel;
+                    listenSyncPending = false;
+                    rolledBack = true;
+                }
+            }
+            if (rolledBack) notifyState();
+        };
+        enqueueListenTask(t, true);
     }
 
     private void setHmFeature(int featureId, boolean on, String label) {
@@ -1189,7 +1549,7 @@ final class SonoController {
             logs.addLast(line);
             while (logs.size() > MAX_LOGS) logs.removeFirst();
         }
-        notifyState();
+        // 日志变化不单独触发整页状态重绘；界面进入设置页时会主动拉取最新状态
     }
 
     void copyLogsToClipboard() {
@@ -1213,10 +1573,12 @@ final class SonoController {
 
     String buildStateJson() {
         JSONObject o = new JSONObject();
+        LinkedHashSet<String> activeAudio = activeAudioSnapshot();
         synchronized (lock) {
             try {
                 o.put("connected", connected);
                 o.put("connecting", connecting);
+                o.put("userDisconnected", userDisconnected);
                 o.put("deviceAddress", deviceAddress);
                 o.put("deviceName", deviceName);
                 boolean isHm = family == FAMILY_HEYMELODY;
@@ -1349,6 +1711,7 @@ final class SonoController {
                     it.put("address", e.getKey());
                     it.put("name", e.getValue());
                     it.put("bonded", isBondedLocked(e.getKey()));
+                    it.put("active", HeadsetSelector.containsIgnoreCase(activeAudio, e.getKey()));
                     scanArr.put(it);
                 }
                 o.put("scanResults", scanArr);
@@ -1358,6 +1721,7 @@ final class SonoController {
                     JSONObject it = new JSONObject();
                     it.put("address", e.getKey());
                     it.put("name", e.getValue());
+                    it.put("active", HeadsetSelector.containsIgnoreCase(activeAudio, e.getKey()));
                     bondedArr.put(it);
                 }
                 o.put("bonded", bondedArr);
@@ -1443,6 +1807,8 @@ final class SonoController {
         int generation;
         int[] readBacks;
         Runnable onAck;
+        Runnable onFail;
+        String coalesceKey;
 
         static Task connect(String address, int gen) {
             Task t = new Task();
@@ -1514,6 +1880,16 @@ final class SonoController {
         }
     }
 
+    /** 连续切换降噪时只保留最新一条待发指令，并丢弃排队中的旧 ANC 回读，避免逐个等 RTT。 */
+    private void enqueueListenTask(Task t, boolean hm) {
+        final int readCmd = hm ? HeyMelodyProtocol.CMD_ANC : OneMoreProtocol.CMD_GET_LISTEN_MODE;
+        tasks.removeIf(x -> "anc".equals(x.coalesceKey)
+                || (!x.write && !x.connectTask && !x.readyTask && x.cmd == readCmd));
+        // 插到队头，避免排在连接初始化的一长串读取或普通开关任务后面
+        tasks.offerFirst(t);
+        ancPrioritySeq++;
+    }
+
     private void workerLoop() {
         while (workerRunning) {
             Task t;
@@ -1525,10 +1901,30 @@ final class SonoController {
             drainIncoming();
             if (t == null) continue;
             if (t.delayMs > 0) {
-                try {
-                    Thread.sleep(t.delayMs);
-                } catch (InterruptedException e) {
-                    break;
+                final int seqAtDelay = ancPrioritySeq;
+                final long delayEnd = SystemClock.elapsedRealtime() + t.delayMs;
+                boolean preempted = false;
+                boolean interrupted = false;
+                while (true) {
+                    long remain = delayEnd - SystemClock.elapsedRealtime();
+                    if (remain <= 0) break;
+                    if (ancPrioritySeq != seqAtDelay) {
+                        preempted = true;
+                        break;
+                    }
+                    try {
+                        Thread.sleep(Math.min(20L, remain));
+                    } catch (InterruptedException e) {
+                        interrupted = true;
+                        break;
+                    }
+                }
+                if (interrupted) break;
+                if (preempted) {
+                    // 有新的降噪切换进来：延迟回读放回队尾，先执行 ANC 写任务
+                    t.delayMs = 0;
+                    tasks.offerLast(t);
+                    continue;
                 }
             }
             if (t.connectTask) {
@@ -1572,6 +1968,7 @@ final class SonoController {
             myGen = generation;
         }
         if (!connected || s == null || o == null) {
+            if (t.onFail != null) t.onFail.run();
             if (t.write && !t.silent) {
                 toast(t.label + "失败：耳机未连接");
                 offerReads(t.readBacks);
@@ -1586,6 +1983,7 @@ final class SonoController {
                 blocked = spatial == 1;
             }
             if (blocked) {
+                if (t.onFail != null) t.onFail.run();
                 if (!t.silent) toast("请先关闭空间音效，空间音效与 LDAC 不可同时开启");
                 offerReads(t.readBacks);
                 return;
@@ -1598,6 +1996,7 @@ final class SonoController {
                 blocked = connectionMode == OneMoreProtocol.CONN_LDAC;
             }
             if (blocked) {
+                if (t.onFail != null) t.onFail.run();
                 if (!t.silent) toast("请先关闭 LDAC，空间音效与 LDAC 不可同时开启");
                 offerReads(t.readBacks);
                 return;
@@ -1618,6 +2017,7 @@ final class SonoController {
                     + "  [" + OneMoreProtocol.hex(frame) + "]");
         } catch (IOException e) {
             log("TX 失败（" + OneMoreProtocol.cmdName(t.cmd) + "）: " + e.getMessage());
+            if (t.onFail != null) t.onFail.run();
             handleIoLoss(s, e);
             if (t.write && !t.silent && generation == myGen && connected) {
                 toast(t.label + "失败：连接已断开");
@@ -1649,6 +2049,7 @@ final class SonoController {
         if (!got) {
             if (myGen != generation || !connected) return; // 握手/连接状态已被用户操作或重连取代，静默丢弃
             log("RX 超时 " + OneMoreProtocol.cmdName(t.cmd));
+            if (t.onFail != null) t.onFail.run();
             if (t.write && !t.silent) {
                 toast(t.label + "失败：耳机无响应");
                 offerReads(t.readBacks);
@@ -1663,6 +2064,7 @@ final class SonoController {
                 if (t.onAck != null) t.onAck.run();
                 offerReads(t.readBacks);
             } else {
+                if (t.onFail != null) t.onFail.run();
                 if (r == 0) {
                     if (!t.silent) toast(t.label + "失败：耳机拒绝（返回 0）");
                 } else if (r == 2) {
@@ -1687,6 +2089,7 @@ final class SonoController {
             myGen = generation;
         }
         if (!connected || s == null || o == null) {
+            if (t.onFail != null) t.onFail.run();
             if (t.write && !t.silent) {
                 toast(t.label + "失败：耳机未连接");
                 offerReads(t.readBacks);
@@ -1709,6 +2112,7 @@ final class SonoController {
                     + "  [" + HeyMelodyProtocol.hex(frame) + "]");
         } catch (IOException e) {
             log("TX 失败（" + HeyMelodyProtocol.cmdName(t.cmd) + "）: " + e.getMessage());
+            if (t.onFail != null) t.onFail.run();
             handleIoLoss(s, e);
             if (t.write && !t.silent && generation == myGen && connected) {
                 toast(t.label + "失败：连接已断开");
@@ -1741,6 +2145,7 @@ final class SonoController {
             if (myGen != generation || !connected) return;
             log("RX 超时 " + HeyMelodyProtocol.cmdName(t.cmd));
             if (t.write) {
+                if (t.onFail != null) t.onFail.run();
                 if (!t.silent) {
                     toast(t.label + "失败：耳机无响应");
                     offerReads(t.readBacks);
@@ -1758,6 +2163,7 @@ final class SonoController {
                 if (t.onAck != null) t.onAck.run();
                 offerReads(t.readBacks);
             } else {
+                if (t.onFail != null) t.onFail.run();
                 if (!t.silent) {
                     String extra = st >= 0 ? String.format(Locale.US, "（0x%02X）", st) : "";
                     toast(t.label + "失败：耳机拒绝" + extra);
@@ -1819,10 +2225,13 @@ final class SonoController {
                 int idx = HeyMelodyProtocol.decodeAncIndex(payload);
                 if (idx >= 0) {
                     synchronized (lock) {
-                        int oldMode = listenMode;
-                        int oldLevel = ancLevel;
-                        applyHmAncIndexLocked(idx);
-                        notify = oldMode != listenMode || oldLevel != ancLevel;
+                        // 乐观切换尚未被耳机确认时，忽略可能属于旧状态的读回
+                        if (!listenSyncPending) {
+                            int oldMode = listenMode;
+                            int oldLevel = ancLevel;
+                            applyHmAncIndexLocked(idx);
+                            notify = oldMode != listenMode || oldLevel != ancLevel;
+                        }
                     }
                 }
                 break;
@@ -1991,10 +2400,12 @@ final class SonoController {
                     int idx = HeyMelodyProtocol.decodeAncPush(f.payload);
                     if (idx >= 0) {
                         synchronized (lock) {
-                            int oldMode = listenMode;
-                            int oldLevel = ancLevel;
-                            applyHmAncIndexLocked(idx);
-                            notify = oldMode != listenMode || oldLevel != ancLevel;
+                            if (!listenSyncPending) {
+                                int oldMode = listenMode;
+                                int oldLevel = ancLevel;
+                                applyHmAncIndexLocked(idx);
+                                notify = oldMode != listenMode || oldLevel != ancLevel;
+                            }
                         }
                     }
                 } else if (event == 0x06) {
@@ -2110,8 +2521,15 @@ final class SonoController {
                     break;
                 }
                 case OneMoreProtocol.CMD_GET_LISTEN_MODE:
-                    if (p.length >= 1) listenMode = p[0] & 0xFF;
-                    else changed = false;
+                    if (listenSyncPending) {
+                        changed = false;
+                    } else if (p.length >= 1) {
+                        listenMode = p[0] & 0xFF;
+                        confirmedListenMode = listenMode;
+                        confirmedAncLevel = -1;
+                    } else {
+                        changed = false;
+                    }
                     break;
                 case OneMoreProtocol.CMD_GET_CONNECTION_MODE:
                     if (p.length >= 1) connectionMode = p[0] & 0xFF;
@@ -2138,6 +2556,10 @@ final class SonoController {
                 default:
                     changed = false;
                     break;
+            }
+            if (changed && p != null && p.length > 0) {
+                // 收到合法的 1MORE 帧应答才确认该设备确实走 1MORE 协议，避免把仅能建 SPP 的设备当成耳机
+                prefs.edit().putString(protoPrefKey(deviceAddress), "onemore").apply();
             }
         }
         if (changed) notifyState();
@@ -2307,6 +2729,10 @@ final class SonoController {
             connectStage = "";
             connectedAtMs = SystemClock.elapsedRealtime();
             seq = 0;
+            lastAutoFailAtMs = 0;
+            lastAutoFailAddress = "";
+            // 仅成功连接后更新上次设备，避免误点其他设备导致下次启动反复自动连接失败
+            prefs.edit().putString(KEY_LAST_ADDRESS, address).apply();
         }
         log("已连接 " + deviceName + " (" + address + ")");
         startReader(s, myGen, hm);
@@ -2354,6 +2780,7 @@ final class SonoController {
             if (myGen != generation) return;
             connecting = false;
             connected = false;
+            pinnedManualAddress = "";
             boolean hm = family == FAMILY_HEYMELODY;
             lastError = message + (hm
                     ? "。请确认耳机已开机、已配对；若手机装有 OPPO 欢律或系统自带的耳机控制页面，请先关闭（会占用耳机的蓝牙控制通道），并关闭其他手机的连接"
@@ -2405,9 +2832,9 @@ final class SonoController {
                 if (myGen == generation && socket == s && connected) {
                     lost = true;
                     shortLived = SystemClock.elapsedRealtime() - connectedAtMs < 3000;
+                    if (shortLived) recordAutoShortLivedFailureLocked();
                     connected = false;
                     connecting = false;
-                    if (shortLived) userDisconnected = true;
                     cur = socket;
                     socket = null;
                     out = null;
@@ -2434,6 +2861,7 @@ final class SonoController {
                 if (shortLived) {
                     toast("连接被耳机立即断开，请查看页面提示");
                     notifyState();
+                    scheduleAutoRetryAfterCooldown();
                 } else {
                     toast("耳机连接已断开，正在尝试自动重连…");
                     notifyState();
@@ -2454,9 +2882,9 @@ final class SonoController {
             if (socket == s && connected) {
                 lost = true;
                 shortLived = SystemClock.elapsedRealtime() - connectedAtMs < 3000;
+                if (shortLived) recordAutoShortLivedFailureLocked();
                 connected = false;
                 connecting = false;
-                if (shortLived) userDisconnected = true;
                 cur = socket;
                 socket = null;
                 out = null;
@@ -2483,6 +2911,7 @@ final class SonoController {
             if (shortLived) {
                 toast("连接被耳机立即断开，请查看页面提示");
                 notifyState();
+                scheduleAutoRetryAfterCooldown();
             } else {
                 toast("耳机连接已断开，正在尝试自动重连…");
                 notifyState();
@@ -2495,14 +2924,17 @@ final class SonoController {
     private void scheduleReconnect() {
         if (shutDown) return;
         final String addr;
+        final int forGen;
         synchronized (lock) {
             addr = deviceAddress;
+            forGen = generation;
         }
         if (addr == null || addr.isEmpty()) return;
         cancelPendingReconnect();
         Runnable r = () -> {
             reconnectRunnable = null;
             if (shutDown || connected || connecting || userDisconnected) return;
+            if (forGen != generation) return; // 期间发生过新的连接/断开操作，旧重连作废
             autoConnectIfPossible();
         };
         reconnectRunnable = r;
@@ -2548,6 +2980,7 @@ final class SonoController {
             } else if (BluetoothAdapter.ACTION_STATE_CHANGED.equals(action)) {
                 int st = intent.getIntExtra(BluetoothAdapter.EXTRA_STATE, BluetoothAdapter.ERROR);
                 refreshBonded();
+                refreshActiveAudioCache();
                 notifyState();
                 if (st == BluetoothAdapter.STATE_ON) {
                     mainHandler.postDelayed(() -> {
@@ -2556,6 +2989,7 @@ final class SonoController {
                     }, 700);
                 } else if (st == BluetoothAdapter.STATE_OFF || st == BluetoothAdapter.STATE_TURNING_OFF) {
                     synchronized (lock) {
+                        preferredActiveAddress = "";
                         if (!connecting) {
                             lastError = "";
                             connectStage = "";
@@ -2564,6 +2998,41 @@ final class SonoController {
                 }
             } else if (BluetoothDevice.ACTION_ACL_CONNECTED.equals(action)) {
                 BluetoothDevice d = intent.getParcelableExtra(BluetoothDevice.EXTRA_DEVICE);
+                refreshActiveAudioCache();
+                if (d == null || !isSupportedDevice(d)) {
+                    notifyState();
+                    return;
+                }
+                String a = null;
+                try {
+                    a = d.getAddress();
+                } catch (Exception e) {
+                    return;
+                }
+                // 耳机开机/重新建好蓝牙链路（如切换 LDAC/连接模式后耳机重启蓝牙）后自动接管
+                scheduleAutoSelectActive("蓝牙链路已连接", a, false, 900);
+            } else if (BluetoothDevice.ACTION_ACL_DISCONNECTED.equals(action)) {
+                BluetoothDevice d = intent.getParcelableExtra(BluetoothDevice.EXTRA_DEVICE);
+                String a = null;
+                try {
+                    a = d == null ? null : d.getAddress();
+                } catch (Exception ignored) {
+                }
+                refreshActiveAudioCache();
+                synchronized (lock) {
+                    if (a != null && !a.isEmpty()) {
+                        final String gone = a;
+                        activeAudioCache.removeIf(x -> x != null && x.equalsIgnoreCase(gone));
+                    }
+                    if (preferredActiveAddress != null && !preferredActiveAddress.isEmpty()
+                            && !HeadsetSelector.containsIgnoreCase(activeAudioCache, preferredActiveAddress)) {
+                        preferredActiveAddress = "";
+                    }
+                }
+                notifyState();
+                scheduleAutoSelectActive("蓝牙链路已断开", null, false, 700);
+            } else if (ACTION_A2DP_ACTIVE_DEVICE_CHANGED.equals(action)) {
+                BluetoothDevice d = intent.getParcelableExtra(BluetoothDevice.EXTRA_DEVICE);
                 if (d == null) return;
                 String a;
                 try {
@@ -2571,23 +3040,51 @@ final class SonoController {
                 } catch (Exception e) {
                     return;
                 }
-                String saved = prefs.getString(KEY_LAST_ADDRESS, "");
-                if (a == null || saved == null || !a.equalsIgnoreCase(saved)) return;
-                // 耳机重新建好蓝牙链路（如切换 LDAC/连接模式后耳机重启蓝牙）：控制通道若未连上则自动恢复
-                if (!connected && !connecting && !userDisconnected) {
-                    Runnable r = () -> {
-                        aclReconnectRunnable = null;
-                        if (shutDown || connected || connecting || userDisconnected) return;
-                        try {
-                            if (d.getBondState() != BluetoothDevice.BOND_BONDED) return;
-                        } catch (Exception e) {
-                            return;
+                synchronized (lock) {
+                    preferredActiveAddress = a == null ? "" : a;
+                }
+                refreshActiveAudioCache();
+                if (isSupportedDevice(d)) {
+                    // 系统媒体输出切换（双连接时尤其重要）：优先采用事件里的实际输出设备
+                    scheduleAutoSelectActive("系统媒体输出已切换", a, true, 300);
+                } else {
+                    notifyState();
+                }
+            } else if (BluetoothA2dp.ACTION_CONNECTION_STATE_CHANGED.equals(action)) {
+                BluetoothDevice d = intent.getParcelableExtra(BluetoothDevice.EXTRA_DEVICE);
+                if (d == null) return;
+                int state = intent.getIntExtra(BluetoothProfile.EXTRA_STATE, BluetoothProfile.STATE_DISCONNECTED);
+                String a = null;
+                try {
+                    a = d.getAddress();
+                } catch (Exception e) {
+                    return;
+                }
+                refreshActiveAudioCache();
+                if (state == BluetoothProfile.STATE_CONNECTED) {
+                    if (!isSupportedDevice(d)) {
+                        notifyState();
+                        return;
+                    }
+                    synchronized (lock) {
+                        preferredActiveAddress = a == null ? "" : a;
+                    }
+                    // 手机音频连接到另一副支持的耳机时自动切换控制通道，无需手动进设备页点选
+                    scheduleAutoSelectActive("蓝牙音频已连接", a, true, 500);
+                } else if (state == BluetoothProfile.STATE_DISCONNECTED) {
+                    synchronized (lock) {
+                        if (a != null && !a.isEmpty()) {
+                            final String gone = a;
+                            activeAudioCache.removeIf(x -> x != null && x.equalsIgnoreCase(gone));
                         }
-                        log("耳机蓝牙链路已恢复，重新建立控制连接");
-                        connect(a);
-                    };
-                    aclReconnectRunnable = r;
-                    mainHandler.postDelayed(r, 600);
+                        if (a != null && !a.isEmpty() && a.equalsIgnoreCase(preferredActiveAddress)) {
+                            preferredActiveAddress = "";
+                        }
+                    }
+                    notifyState();
+                    scheduleAutoSelectActive("蓝牙音频已断开", null, false, 600);
+                } else {
+                    notifyState();
                 }
             } else if (BluetoothDevice.ACTION_BOND_STATE_CHANGED.equals(action)) {
                 BluetoothDevice d = intent.getParcelableExtra(BluetoothDevice.EXTRA_DEVICE);
@@ -2638,13 +3135,19 @@ final class SonoController {
         f.addAction(BluetoothAdapter.ACTION_STATE_CHANGED);
         f.addAction(BluetoothDevice.ACTION_BOND_STATE_CHANGED);
         f.addAction(BluetoothDevice.ACTION_ACL_CONNECTED);
+        f.addAction(BluetoothDevice.ACTION_ACL_DISCONNECTED);
+        f.addAction(ACTION_A2DP_ACTIVE_DEVICE_CHANGED);
+        f.addAction(BluetoothA2dp.ACTION_CONNECTION_STATE_CHANGED);
         try {
             if (Build.VERSION.SDK_INT >= 33) {
-                context.registerReceiver(bleReceiver, f, Context.RECEIVER_NOT_EXPORTED);
+                // 蓝牙广播由蓝牙系统服务（高权限应用）发出：API 33+ 必须用 EXPORTED 才能收到，
+                // NOT_EXPORTED 会静默丢弃 ACL/A2DP/媒体输出切换事件
+                context.registerReceiver(bleReceiver, f, Context.RECEIVER_EXPORTED);
             } else {
                 context.registerReceiver(bleReceiver, f);
             }
             receiverRegistered = true;
+            log("蓝牙状态监听已注册");
         } catch (Exception e) {
             log("注册蓝牙广播失败: " + e);
         }
