@@ -152,6 +152,47 @@ public final class HeyMelodyProtocolCheck {
         check(HeyMelodyProtocol.looksLikeOppo("OnePlus Buds Pro 3"), "设备名识别 OnePlus");
         check(!HeyMelodyProtocol.looksLikeOppo("1MORE SonoFlow S"), "1MORE 不被识别为 OPPO");
         eq(HeyMelodyProtocol.guessModel("OPPO Enco Air4 Pro"), "OPPO Enco Air4 Pro", "设备名猜测型号");
+        eq(HeyMelodyProtocol.decodeProductId(bytes(0, 0x12, 0x1C, 0x06)), "061C12", "realme Air 5 Pro 产品 ID");
+        eq(HeyMelodyProtocol.modelName("061C12"), "realme Buds Air 5 Pro", "realme PID 映射型号");
+        eq(HeyMelodyProtocol.guessModel("realme Buds Air 5 Pro"), "realme Buds Air 5 Pro", "realme 设备名猜测型号");
+        check(HeyMelodyProtocol.looksLikeOppo("realme Buds Air 5 Pro"), "设备名识别 realme");
+        check(HeyMelodyProtocol.isRealme("061C12", ""), "realme PID 识别");
+        check(!HeyMelodyProtocol.isRealme("067C10", "OPPO Enco Air4 Pro"), "OPPO PID 不误判为 realme");
+        check(HeyMelodyProtocol.isRealme("", "realme Buds Air 5 Pro"), "PID 未回时按设备名识别 realme");
+        check(!HeyMelodyProtocol.isRealme("", "OPPO / realme 耳机"), "App 占位名不误判为 realme");
+        check(!HeyMelodyProtocol.isRealme("", "耳机"), "中性占位名不误判为 realme");
+        check(!HeyMelodyProtocol.isRealme("", HeyMelodyProtocol.FALLBACK_DEVICE_NAME)
+                && !HeyMelodyProtocol.isRealme("", HeyMelodyProtocol.GENERIC_MODEL_NAME),
+                "兜底连接名与通用型号串不误判为 realme");
+        check(!"realme 耳机".equals(HeyMelodyProtocol.guessModel("OPPO / realme 耳机"))
+                && !"realme 耳机".equals(HeyMelodyProtocol.guessModel("耳机"))
+                && HeyMelodyProtocol.guessModel(HeyMelodyProtocol.FALLBACK_DEVICE_NAME)
+                        .equals(HeyMelodyProtocol.GENERIC_MODEL_NAME)
+                && HeyMelodyProtocol.guessModel(HeyMelodyProtocol.GENERIC_MODEL_NAME)
+                        .equals(HeyMelodyProtocol.GENERIC_MODEL_NAME),
+                "占位名与通用型号串不猜测为 realme 型号");
+        check(HeyMelodyProtocol.ancLayoutFor("", "OPPO / realme 耳机").name.equals("oppo")
+                && HeyMelodyProtocol.ancLayoutFor("", "耳机").name.equals("oppo"), "占位名使用中性 OPPO 布局");
+        check(HeyMelodyProtocol.ancLayoutFor("061C12", "").name.equals("realme"), "realme 使用 realme 降噪布局");
+        check(HeyMelodyProtocol.ancLayoutFor("067C10", "").name.equals("oppo"), "OPPO 使用 Air4 Pro 降噪布局");
+
+        HeyMelodyProtocol.AncLayout rl = HeyMelodyProtocol.ANC_LAYOUT_REALME;
+        check(rl.mainIndex(0) == 0 && rl.mainIndex(1) == 3 && rl.mainIndex(3) == 1, "realme 主模式位图 关0/降噪深度3/通透1");
+        check(rl.subIndex(HeyMelodyProtocol.ANC_SMART) == 5 && rl.subIndex(HeyMelodyProtocol.ANC_DEEP) == 3
+                && rl.subIndex(HeyMelodyProtocol.ANC_MEDIUM) == 4
+                && rl.subIndex(HeyMelodyProtocol.ANC_LIGHT) == 2, "realme 子档位图 智5/深3/中4/轻2");
+        check(rl.listenModeForIndex(0) == 0 && rl.levelForIndex(0) == -1
+                && rl.listenModeForIndex(1) == 3
+                && rl.listenModeForIndex(2) == 1 && rl.levelForIndex(2) == HeyMelodyProtocol.ANC_LIGHT
+                && rl.levelForIndex(3) == HeyMelodyProtocol.ANC_DEEP
+                && rl.levelForIndex(4) == HeyMelodyProtocol.ANC_MEDIUM
+                && rl.levelForIndex(5) == HeyMelodyProtocol.ANC_SMART, "realme 读回编号映射");
+        check(rl.listenModeForIndex(7) == -1, "realme 未知位图编号忽略");
+        HeyMelodyProtocol.AncLayout al = HeyMelodyProtocol.ANC_LAYOUT_AIR4_PRO;
+        check(al.listenModeForIndex(0) == 0 && al.listenModeForIndex(3) == 0
+                && al.listenModeForIndex(2) == 3 && al.listenModeForIndex(8) == 3
+                && al.listenModeForIndex(1) == 1 && al.levelForIndex(1) == -1
+                && al.levelForIndex(4) == HeyMelodyProtocol.ANC_DEEP, "OPPO Air4 Pro 离线编号映射保持不变");
 
         // 9) ANC
         check(HeyMelodyProtocol.decodeAncIndex(bytes(0, 1, 1, 0x10)) == 4, "ANC 查询：深度降噪 4");
@@ -160,6 +201,22 @@ public final class HeyMelodyProtocolCheck {
         check(HeyMelodyProtocol.decodeAncIndex(bytes(0, 1, 1, 0x04)) == 2, "ANC 查询：通透 2");
         check(HeyMelodyProtocol.decodeAncPush(bytes(3, 2, 5)) == 5, "ANC 推送：中度 5");
         check(HeyMelodyProtocol.decodeAncIndex(bytes(1, 0)) == -1, "ANC 失败状态 -1");
+        check(HeyMelodyProtocol.decodeAncIndex(bytes(0, 1, 1, 0x01)) == 0 && rl.listenModeForIndex(0) == 0,
+                "realme 查询：关闭 0");
+        check(HeyMelodyProtocol.decodeAncIndex(bytes(0, 1, 1, 0x08)) == 3 && rl.levelForIndex(3) == HeyMelodyProtocol.ANC_DEEP,
+                "realme 查询：深度 3");
+        check(HeyMelodyProtocol.decodeAncIndex(bytes(0, 1, 1, 0x20)) == 5 && rl.levelForIndex(5) == HeyMelodyProtocol.ANC_SMART,
+                "realme 查询：智能 5");
+        check(HeyMelodyProtocol.decodeAncPush(bytes(3, 1, 1, 0x04, 0)) == 2, "realme 推送：轻度 2");
+        check(HeyMelodyProtocol.decodeAncPush(bytes(3, 1, 1, 0x10, 0)) == 4, "realme 推送：中度 4");
+        check(HeyMelodyProtocol.decodeAncPush(bytes(3, 1, 1, 0x02, 0)) == 1, "realme 推送：通透 1");
+        check(HeyMelodyProtocol.decodeAncIndex(bytes(0, 1, 2, 1), rl) == 1, "realme mType=2：通透 1");
+        check(HeyMelodyProtocol.decodeAncIndex(bytes(0, 1, 2, 3), rl) == 3, "realme mType=2：深度 3");
+        check(HeyMelodyProtocol.decodeAncPush(bytes(3, 2, 1), rl) == 1, "realme mType=2 推送：通透 1");
+        check(HeyMelodyProtocol.decodeAncPush(bytes(3, 2, 3), rl) == 3, "realme mType=2 推送：深度 3");
+        check(HeyMelodyProtocol.decodeAncIndex(bytes(0, 1, 2, 1)) == -1, "OPPO mType=2 仍拒绝主模式 1");
+        check(HeyMelodyProtocol.isSmartLevelPush(bytes(3, 4, 1, 0x08, 0)), "智能动态实时档位推送识别");
+        check(!HeyMelodyProtocol.isSmartLevelPush(bytes(3, 1, 1, 0x08, 0)), "普通模式推送不误判为智能实时档位");
 
         // 10) 功能开关
         Map<Integer, Integer> f = HeyMelodyProtocol.decodeFeatures(bytes(0, 5, 0x11, 1, 0x06, 0, 0x28, 1, 0x18, 1, 0x1B, 0));

@@ -63,16 +63,110 @@ final class HeyMelodyProtocol {
             FEATURE_HIRES, FEATURE_SPATIAL_LEGACY, FEATURE_GAME_MAIN
     };
 
-    // Air4 Pro 降噪协议编号（0x0404 位图索引）
+    static final String PID_REALME_BUDS_AIR5_PRO = "061C12";
+
+    // 应用内统一的降噪子档语义值（同时沿用 Air4 Pro 协议的位图索引）。
+    // 具体机型写入/解析时通过 AncLayout 映射为各自的 0x0404 协议编号。
+    static final int ANC_SMART = 7;          // 智能动态
+    static final int ANC_DEEP = 4;           // 深度降噪
+    static final int ANC_MEDIUM = 5;         // 中度降噪
+    static final int ANC_LIGHT = 6;          // 轻度降噪
+
+    // OPPO Enco Air4 Pro 降噪协议编号（0x0404 位图索引）
     static final int ANC_OFF = 0;            // 0/3 都表示关闭
     static final int ANC_OFF_ALT = 3;
     static final int ANC_ON = 1;             // 降噪主模式
     static final int ANC_TRANSPARENCY = 2;   // 2/8 都表示通透
     static final int ANC_TRANSPARENCY_ALT = 8;
-    static final int ANC_SMART = 7;          // 智能动态
-    static final int ANC_DEEP = 4;           // 深度降噪
-    static final int ANC_MEDIUM = 5;         // 中度降噪
-    static final int ANC_LIGHT = 6;          // 轻度降噪
+
+    /**
+     * 机型专属的降噪位图布局。
+     *
+     * OPPO Enco Air4 Pro 与 realme Buds Air 5 Pro 的 0x0404 位图编号完全不同：
+     * realme 的 0=关闭、1=通透、2=轻度、3=深度、4=中度、5=智能（同一 wire 位图在 realme
+     * 系列上通用；Air5 Pro 没有独立的“普通降噪”位，主「降噪」按钮默认发深度档）。
+     */
+    static final class AncLayout {
+        final String name;
+        final int offIndex;
+        final int offAltIndex;
+        final int ancMainIndex;
+        final int transparencyIndex;
+        final int transparencyAltIndex;
+        final int smartIndex;
+        final int deepIndex;
+        final int mediumIndex;
+        final int lightIndex;
+
+        AncLayout(String name, int offIndex, int offAltIndex, int ancMainIndex,
+                  int transparencyIndex, int transparencyAltIndex,
+                  int smartIndex, int deepIndex, int mediumIndex, int lightIndex) {
+            this.name = name;
+            this.offIndex = offIndex;
+            this.offAltIndex = offAltIndex;
+            this.ancMainIndex = ancMainIndex;
+            this.transparencyIndex = transparencyIndex;
+            this.transparencyAltIndex = transparencyAltIndex;
+            this.smartIndex = smartIndex;
+            this.deepIndex = deepIndex;
+            this.mediumIndex = mediumIndex;
+            this.lightIndex = lightIndex;
+        }
+
+        boolean isOff(int idx) {
+            return idx == offIndex || (offAltIndex >= 0 && idx == offAltIndex);
+        }
+
+        boolean isTransparency(int idx) {
+            return idx == transparencyIndex || (transparencyAltIndex >= 0 && idx == transparencyAltIndex);
+        }
+
+        /** 主模式按钮对应的协议编号：0 关闭 / 1 降噪 / 3 通透。 */
+        int mainIndex(int listenMode) {
+            if (listenMode == 0) return offIndex;
+            if (listenMode == 1) return ancMainIndex;
+            if (listenMode == 3) return transparencyIndex;
+            return -1;
+        }
+
+        /** 语义子档 -> 协议编号，未知返回 -1。 */
+        int subIndex(int level) {
+            if (level == ANC_SMART) return smartIndex;
+            if (level == ANC_DEEP) return deepIndex;
+            if (level == ANC_MEDIUM) return mediumIndex;
+            if (level == ANC_LIGHT) return lightIndex;
+            return -1;
+        }
+
+        /** 协议编号 -> 语义子档；非子档返回 -1。 */
+        int levelForSubIndex(int idx) {
+            if (idx == smartIndex) return ANC_SMART;
+            if (idx == deepIndex) return ANC_DEEP;
+            if (idx == mediumIndex) return ANC_MEDIUM;
+            if (idx == lightIndex) return ANC_LIGHT;
+            return -1;
+        }
+
+        /** 协议编号 -> 主模式（0/1/3），未知返回 -1。 */
+        int listenModeForIndex(int idx) {
+            if (idx < 0) return -1;
+            if (isOff(idx)) return 0;
+            if (isTransparency(idx)) return 3;
+            if (idx == ancMainIndex || levelForSubIndex(idx) >= 0) return 1;
+            return -1;
+        }
+
+        /** 协议编号 -> 语义子档；普通 ANC 主模式返回 -1。 */
+        int levelForIndex(int idx) {
+            return levelForSubIndex(idx);
+        }
+    }
+
+    static final AncLayout ANC_LAYOUT_AIR4_PRO = new AncLayout(
+            "oppo", ANC_OFF, ANC_OFF_ALT, ANC_ON, ANC_TRANSPARENCY, ANC_TRANSPARENCY_ALT,
+            ANC_SMART, ANC_DEEP, ANC_MEDIUM, ANC_LIGHT);
+    static final AncLayout ANC_LAYOUT_REALME = new AncLayout(
+            "realme", 0, -1, 3, 1, -1, 5, 3, 4, 2);
 
     private HeyMelodyProtocol() {
     }
@@ -343,27 +437,41 @@ final class HeyMelodyProtocol {
 
     /** 解析 0x810C 或 0x0204 事件 3 的 ANC 状态，返回当前生效的协议编号；未知返回 -1。 */
     static int decodeAncIndex(byte[] payload) {
+        return decodeAncIndex(payload, ANC_LAYOUT_AIR4_PRO);
+    }
+
+    static int decodeAncIndex(byte[] payload, AncLayout layout) {
         if (payload == null || payload.length < 2 || payload[0] != 0) return -1;
-        return decodeAncBody(Arrays.copyOfRange(payload, 1, payload.length));
+        return decodeAncBody(Arrays.copyOfRange(payload, 1, payload.length), layout);
     }
 
     static int decodeAncPush(byte[] payload) {
+        return decodeAncPush(payload, ANC_LAYOUT_AIR4_PRO);
+    }
+
+    static int decodeAncPush(byte[] payload, AncLayout layout) {
         if (payload == null || payload.length < 2 || payload[0] != 0x03) return -1;
         byte[] body = Arrays.copyOfRange(payload, 1, payload.length);
         if (body.length == 0) return -1;
         // realme 的 ANC 推送是 2 字节 [type, value]，其中 type=1 表示位图。
         if (body.length == 2) {
             if (body[0] == 1) return firstSetBit(body, 1, body.length);
-            if (body[0] == 2) return levelToIndex(body[1] & 0xFF);
+            if (body[0] == 2) return levelToIndex(body[1] & 0xFF, layout);
             return -1;
         }
-        return decodeAncBody(body);
+        return decodeAncBody(body, layout);
     }
 
-    private static int decodeAncBody(byte[] body) {
+    /** 智能动态模式下的实时档位推送（事件 3 内层类型 4），不代表用户切换到了固定档位。 */
+    static boolean isSmartLevelPush(byte[] payload) {
+        return payload != null && payload.length >= 3 && payload[0] == 0x03
+                && (payload[1] & 0xFF) == 4;
+    }
+
+    private static int decodeAncBody(byte[] body, AncLayout layout) {
         if (body == null || body.length < 1) return -1;
         int inner = body[0] & 0xFF;
-        if (inner == 1) return decodeCurrentModeDto(body, 1);
+        if (inner == 1) return decodeCurrentModeDto(body, 1, layout);
         if (inner == 4) {
             // 智能降噪实时档位：mType=1 位图。只作为当前模式编号参考。
             if (body.length >= 2 && (body[1] & 0xFF) == 1) return firstSetBit(body, 2, body.length);
@@ -372,20 +480,26 @@ final class HeyMelodyProtocol {
         return -1;
     }
 
-    private static int decodeCurrentModeDto(byte[] body, int off) {
+    private static int decodeCurrentModeDto(byte[] body, int off, AncLayout layout) {
         if (body.length <= off) return -1;
         int mType = body[off] & 0xFF;
         if (mType == 1) return firstSetBit(body, off + 1, body.length);
-        if (mType == 2 && body.length > off + 1) return levelToIndex(body[off + 1] & 0xFF);
+        if (mType == 2 && body.length > off + 1) return levelToIndex(body[off + 1] & 0xFF, layout);
         return -1;
     }
 
-    private static int levelToIndex(int level) {
+    private static int levelToIndex(int level, AncLayout layout) {
         // 该 DTO 的 value 在不同固件里含义不完全一致；Air4 Pro 使用位图 mType=1，
-        // 这里仅在值恰好落在已知子档编号时采用，避免误判主模式。
-        if (level == ANC_DEEP || level == ANC_MEDIUM || level == ANC_LIGHT || level == ANC_SMART) return level;
-        if (level == ANC_OFF || level == ANC_TRANSPARENCY) return level;
-        return -1;
+        // 这里仅在值恰好落在该机型已知编号时采用，避免误判主模式。
+        AncLayout use = layout == null ? ANC_LAYOUT_AIR4_PRO : layout;
+        if (use == ANC_LAYOUT_AIR4_PRO) {
+            if (level == ANC_DEEP || level == ANC_MEDIUM || level == ANC_LIGHT || level == ANC_SMART) {
+                return level;
+            }
+            if (level == ANC_OFF || level == ANC_TRANSPARENCY) return level;
+            return -1;
+        }
+        return use.listenModeForIndex(level) >= 0 ? level : -1;
     }
 
     private static int firstSetBit(byte[] bytes, int from, int to) {
@@ -658,18 +772,75 @@ final class HeyMelodyProtocol {
                 return "OPPO Enco Free4";
             case "065C10":
                 return "OPPO Enco Air3 Pro";
+            case PID_REALME_BUDS_AIR5_PRO:
+                return "realme Buds Air 5 Pro";
             default:
-                return "OPPO 耳机 (" + productId.toUpperCase(Locale.ROOT) + ")";
+                return "OPPO / realme 耳机 (" + productId.toUpperCase(Locale.ROOT) + ")";
         }
     }
 
-    static String guessModel(String deviceName) {
-        if (deviceName != null) {
+    static boolean isRealmeProduct(String productId) {
+        return productId != null && PID_REALME_BUDS_AIR5_PRO.equalsIgnoreCase(productId.trim());
+    }
+
+    /**
+     * 判断当前连接是否按 realme 协议布局处理：PID 优先，已知 OPPO PID 不误判；
+     * PID 尚未读回时仅对真实蓝牙名兜底（App 占位显示名与用户改名的设备不参与识别）。
+     */
+    static boolean isRealme(String productId, String deviceName) {
+        String pid = productId == null ? "" : productId.trim();
+        if (!pid.isEmpty()) {
+            if (isRealmeProduct(pid)) return true;
+            if (isKnownOppoProduct(pid)) return false;
+        }
+        if (deviceName != null && !isPlaceholderDeviceName(deviceName)) {
             String u = deviceName.toUpperCase(Locale.ROOT);
+            if (u.contains("REALME")) return true;
+        }
+        return false;
+    }
+
+    /** 连接时拿不到蓝牙名称使用的占位名，不参与 realme / 型号识别。 */
+    static final String FALLBACK_DEVICE_NAME = "蓝牙耳机";
+    /** 无法确定型号时的展示名；同时也是需排除的占位串。 */
+    static final String GENERIC_MODEL_NAME = "OPPO / 一加 / realme 耳机";
+
+    private static boolean isPlaceholderDeviceName(String deviceName) {
+        if (deviceName == null) return false;
+        String name = deviceName.trim();
+        return name.equalsIgnoreCase(FALLBACK_DEVICE_NAME) || name.equalsIgnoreCase("耳机")
+                || name.equalsIgnoreCase("OPPO 耳机") || name.equalsIgnoreCase("OPPO / realme 耳机")
+                || name.equalsIgnoreCase(GENERIC_MODEL_NAME);
+    }
+
+    private static boolean isKnownOppoProduct(String productId) {
+        switch (productId.toUpperCase(Locale.ROOT)) {
+            case "067C10":
+            case "067410":
+            case "06EC10":
+            case "068C10":
+            case "065C10":
+                return true;
+            default:
+                return false;
+        }
+    }
+
+    static AncLayout ancLayoutFor(String productId, String deviceName) {
+        return isRealme(productId, deviceName) ? ANC_LAYOUT_REALME : ANC_LAYOUT_AIR4_PRO;
+    }
+
+    static String guessModel(String deviceName) {
+        if (deviceName != null && !isPlaceholderDeviceName(deviceName)) {
+            String u = deviceName.toUpperCase(Locale.ROOT);
+            if (u.contains("REALME")) {
+                if (u.contains("AIR 5 PRO")) return "realme Buds Air 5 Pro";
+                return "realme 耳机";
+            }
             if (u.contains("AIR4 PRO")) return "OPPO Enco Air4 Pro";
             if (u.contains("ENCO")) return "OPPO Enco 系列";
         }
-        return "OPPO / 一加 / realme 耳机";
+        return GENERIC_MODEL_NAME;
     }
 
     static boolean looksLikeOppo(String deviceName) {

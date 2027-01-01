@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# 耳机控制（1MORE SonoFlow S / OPPO Enco Air4 Pro）独立 App 构建脚本（aapt2 + javac + d8 + zipalign + apksigner，无 Gradle / 无第三方依赖）
+# 耳机控制（1MORE SonoFlow S / OPPO Enco Air4 Pro / realme Buds Air 5 Pro）独立 App 构建脚本（aapt2 + javac + d8 + zipalign + apksigner，无 Gradle / 无第三方依赖）
 set -euo pipefail
 cd "$(dirname "$0")"
 die() { echo "ERROR: $*" >&2; exit 1; }
@@ -16,7 +16,7 @@ BT="$SDK/build-tools/$BUILD_TOOLS_VERSION"
 [ -f "$AJAR" ] || die "缺少 Android 平台：$AJAR"
 [ -x "$BT/aapt2" ] || die "缺少 build-tools：$BT"
 
-VERSION="1.5.1"
+VERSION="1.6.0"
 OUT_NAME="HeadsetControl-v${VERSION}.apk"
 KEYSTORE="${SONO_KEYSTORE:-sonoflow.keystore}"
 KEY_ALIAS="${SONO_KEY_ALIAS:-sonoflow}"
@@ -66,6 +66,7 @@ echo "$BADGING" | grep -q "android.permission.BLUETOOTH_SCAN" || die "缺少 BLU
 unzip -Z1 "$OUT_NAME" | grep -q '^assets/public/index.html$' || die "缺少前端首页"
 unzip -Z1 "$OUT_NAME" | grep -q '^assets/public/img/headphones.png$' || die "缺少 1MORE 产品图"
 unzip -Z1 "$OUT_NAME" | grep -q '^assets/public/img/enco_air4_pro.png$' || die "缺少 OPPO 产品图"
+unzip -Z1 "$OUT_NAME" | grep -q '^assets/public/img/realme_buds_air5_pro.png$' || die "缺少 realme 产品图"
 SHA256="$(sha256sum "$OUT_NAME" | awk '{print $1}')"
 SIZE="$(stat -c%s "$OUT_NAME")"
 echo "OK: $(pwd)/$OUT_NAME  (${SIZE} bytes, sha256 ${SHA256})"

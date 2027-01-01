@@ -23,6 +23,7 @@ public final class HeadsetSelectorCheck {
         check(HeadsetSelector.isSupportedName("OnePlus Buds Pro 3"), "识别 OnePlus 耳机");
         check(HeadsetSelector.isSupportedName("OPPO Headphone X"), "排除词不误伤 HEADPHONE");
         check(HeadsetSelector.isSupportedName("realme Buds Air 6"), "识别 realme 耳机");
+        check(HeadsetSelector.isSupportedName("realme Buds Air 5 Pro"), "识别 realme Buds Air 5 Pro");
         check(!HeadsetSelector.isSupportedName("OPPO Watch 4 Pro"), "排除 OPPO 手表");
         check(!HeadsetSelector.isSupportedName("OPPO Pad Air"), "排除 OPPO Pad Air 平板");
         check(!HeadsetSelector.isSupportedName("OPPO Pad 4 Pro"), "排除 OPPO Pad 平板");

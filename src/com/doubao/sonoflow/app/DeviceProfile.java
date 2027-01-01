@@ -69,20 +69,29 @@ final class DeviceProfile {
     static Features heymelody(boolean spatialSupported, boolean spatialModes, boolean hiResSupported,
                               boolean gameSupported, boolean dualSupported, boolean gesturesSupported,
                               boolean personalNoiseSupported, boolean wearDetectionSupported) {
+        return heymelody("", null, spatialSupported, spatialModes, hiResSupported, gameSupported,
+                dualSupported, gesturesSupported, personalNoiseSupported, wearDetectionSupported);
+    }
+
+    static Features heymelody(String productId, String deviceName, boolean spatialSupported, boolean spatialModes,
+                              boolean hiResSupported, boolean gameSupported, boolean dualSupported,
+                              boolean gesturesSupported, boolean personalNoiseSupported,
+                              boolean wearDetectionSupported) {
+        boolean realme = HeyMelodyProtocol.isRealme(productId, deviceName);
         Features f = new Features();
         f.batteryComponents = true;
         f.ancLevels = true;
         f.spatialSupported = spatialSupported;
         f.spatialModes = spatialSupported && spatialModes;
         f.highQualitySupported = hiResSupported;
-        f.highQualityType = "hires";
-        f.highQualityLabel = "Hi-Res 模式";
+        f.highQualityType = realme ? "ldac" : "hires";
+        f.highQualityLabel = realme ? "LDAC" : "Hi-Res 模式";
         // OPPO 官方配置虽有 spatialHiResMutex 字段，但实测相关型号可同时读回开启，不强制互斥
         f.highQualityConflictsWithSpatial = false;
         f.gameMode = gameSupported;
         f.eqPresets = true;
         f.eqStyle = "master";
-        f.eqLabel = "Enco Master 调音";
+        f.eqLabel = realme ? "音效" : "Enco Master 调音";
         f.customEq = false;
         f.dualSupported = dualSupported;
         f.dualPeers = true;
@@ -91,12 +100,29 @@ final class DeviceProfile {
         f.personalNoise = personalNoiseSupported;
         f.wearDetection = wearDetectionSupported;
         f.guide = false;
-        f.heroImage = "img/enco_air4_pro.png";
+        f.heroImage = realme ? "img/realme_buds_air5_pro.png" : "img/enco_air4_pro.png";
         return f;
     }
 
     static boolean supportsGestures(String productId) {
-        return "067C10".equalsIgnoreCase(productId);
+        return supportsGestures(productId, null);
+    }
+
+    static boolean supportsGestures(String productId, String deviceName) {
+        return "067C10".equalsIgnoreCase(productId)
+                || usesRealmeAir5ProGestures(productId, deviceName);
+    }
+
+    /**
+     * Air 5 Pro 的触控功能表只属于该机型：PID 非空时以 PID 为准，只有 PID 尚未读回时才允许按真实设备名识别；
+     * 未知的非空 realme PID 不能套用 Air 5 Pro 的触控掩码。
+     */
+    private static boolean usesRealmeAir5ProGestures(String productId, String deviceName) {
+        String pid = productId == null ? "" : productId.trim();
+        if (!pid.isEmpty()) {
+            return HeyMelodyProtocol.PID_REALME_BUDS_AIR5_PRO.equalsIgnoreCase(pid);
+        }
+        return HeyMelodyProtocol.isRealme("", deviceName);
     }
 
     // ---- 耳机操控（Touch controls）名称与可选功能 ----
@@ -104,7 +130,7 @@ final class DeviceProfile {
     private static final int[] FLAG_ORDER = {512, 4, 1, 32, 64, 8, 16, 8192, 1024, 2048, 4096, 128};
     private static final int[] FLAG_CODE = {0, 1, 3, 5, 6, 11, 12, 17, 7, 10, 13, 8};
 
-    private static int touchSupportMask(String productId, int action) {
+    private static int touchSupportMask(String productId, String deviceName, int action) {
         if ("067C10".equalsIgnoreCase(productId)) {
             // OPPO Enco Air4 Pro 各手势支持的功能位图（来自公开机型目录）
             switch (action) {
@@ -112,6 +138,15 @@ final class DeviceProfile {
                 case 2: return 8805;
                 case 3: return 8801;
                 case 6: return 536;
+                default: return -1;
+            }
+        }
+        if (usesRealmeAir5ProGestures(productId, deviceName)) {
+            // realme Buds Air 5 Pro 双耳触控：双击/三击/长按各自可选功能（来自 QuickBuds 机型数据）
+            switch (action) {
+                case 2: return 581;   // 无操作、播放/暂停、语音助手、下一首
+                case 3: return 8825;  // 无操作、语音助手、上一首、下一首、音量±、游戏模式
+                case 4: return 8833;  // 无操作、语音助手、降噪控制、游戏模式
                 default: return -1;
             }
         }
@@ -130,8 +165,13 @@ final class DeviceProfile {
 
     static List<GestureChoice> gestureChoices(String productId, int deviceType, int button, int action,
                                               int currentFn, List<HeyMelodyProtocol.GestureRecord> all) {
+        return gestureChoices(productId, null, deviceType, button, action, currentFn, all);
+    }
+
+    static List<GestureChoice> gestureChoices(String productId, String deviceName, int deviceType, int button,
+                                              int action, int currentFn, List<HeyMelodyProtocol.GestureRecord> all) {
         List<Integer> codes = new ArrayList<>();
-        int mask = button == 6 ? -1 : touchSupportMask(productId, action);
+        int mask = button == 6 ? -1 : touchSupportMask(productId, deviceName, action);
         if (mask >= 0) {
             for (int i = 0; i < FLAG_ORDER.length; i++) {
                 if ((mask & FLAG_ORDER[i]) != 0) addCode(codes, FLAG_CODE[i]);
@@ -200,13 +240,25 @@ final class DeviceProfile {
 
     static List<GestureChoice> gestureChoicesForRecord(String productId, HeyMelodyProtocol.GestureRecord record,
                                                       List<HeyMelodyProtocol.GestureRecord> all) {
-        return gestureChoices(productId, record.deviceType, record.button, record.action, record.fn, all);
+        return gestureChoicesForRecord(productId, null, record, all);
+    }
+
+    static List<GestureChoice> gestureChoicesForRecord(String productId, String deviceName,
+                                                      HeyMelodyProtocol.GestureRecord record,
+                                                      List<HeyMelodyProtocol.GestureRecord> all) {
+        return gestureChoices(productId, deviceName, record.deviceType, record.button, record.action, record.fn, all);
     }
 
     static String gestureLabelForRecord(String productId, HeyMelodyProtocol.GestureRecord record,
                                         List<HeyMelodyProtocol.GestureRecord> all) {
+        return gestureLabelForRecord(productId, null, record, all);
+    }
+
+    static String gestureLabelForRecord(String productId, String deviceName,
+                                        HeyMelodyProtocol.GestureRecord record,
+                                        List<HeyMelodyProtocol.GestureRecord> all) {
         String pid = productId == null ? "" : productId.toUpperCase(Locale.ROOT);
-        for (GestureChoice c : gestureChoicesForRecord(pid, record, all)) {
+        for (GestureChoice c : gestureChoicesForRecord(pid, deviceName, record, all)) {
             if (c.fn == record.fn) return c.label;
         }
         return gestureFunctionLabel(record.fn);
@@ -220,6 +272,7 @@ final class DeviceProfile {
         m.put("06EC10", "OPPO Enco X4");
         m.put("068C10", "OPPO Enco Free4");
         m.put("065C10", "OPPO Enco Air3 Pro");
+        m.put(HeyMelodyProtocol.PID_REALME_BUDS_AIR5_PRO, "realme Buds Air 5 Pro");
         return m;
     }
 }

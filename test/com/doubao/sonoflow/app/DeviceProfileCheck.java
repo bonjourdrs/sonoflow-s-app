@@ -44,7 +44,26 @@ public final class DeviceProfileCheck {
         check(hmMin.findEarbuds && !hmMin.gestures, "OPPO 查找为通用，操控按型号/回读决定");
 
         check(DeviceProfile.supportsGestures("067C10"), "Air4 Pro 识别支持耳机操控");
+        check(DeviceProfile.supportsGestures("061C12"), "realme Air 5 Pro 识别支持耳机操控");
+        check(DeviceProfile.supportsGestures("", "realme Buds Air 5 Pro") && !DeviceProfile.supportsGestures("", "OPPO / realme 耳机"),
+                "PID 未回时触控支持按真实设备名识别 realme，占位名不误判");
+        check(!DeviceProfile.supportsGestures("", HeyMelodyProtocol.FALLBACK_DEVICE_NAME),
+                "连接兜底名蓝牙耳机不套用 Air5 Pro 触控");
+        check(!DeviceProfile.supportsGestures("999999", "realme Buds Air 5 Pro"),
+                "未知非空 realme PID 不套用 Air5 Pro 触控");
         check(!DeviceProfile.supportsGestures("123456"), "未知型号不假定支持耳机操控");
+
+        DeviceProfile.Features rm = DeviceProfile.heymelody("061C12", "realme Buds Air 5 Pro",
+                true, false, true, true, true, true, false, true);
+        check(rm.batteryComponents && rm.ancLevels, "realme：三电量、降噪子档");
+        check(rm.spatialSupported && !rm.spatialModes, "realme：空间音效仅开关");
+        check(rm.highQualitySupported && "ldac".equals(rm.highQualityType)
+                && "LDAC".equals(rm.highQualityLabel) && !rm.highQualityConflictsWithSpatial, "realme：LDAC 标签");
+        check("master".equals(rm.eqStyle) && "音效".equals(rm.eqLabel) && !rm.customEq, "realme：音效预设列表");
+        check(rm.dualSupported && rm.dualPeers, "realme：双设备与设备列表");
+        check(rm.gestures && rm.findEarbuds && rm.wearDetection && !rm.personalNoise && !rm.guide,
+                "realme：操控/查找/佩戴检测，无个性化降噪/按键指引");
+        check("img/realme_buds_air5_pro.png".equals(rm.heroImage), "realme 产品图");
 
         List<HeyMelodyProtocol.GestureRecord> all = new ArrayList<>();
         all.add(new HeyMelodyProtocol.GestureRecord(1, 1, 1, 1));
@@ -61,6 +80,25 @@ public final class DeviceProfileCheck {
         Set<Integer> c6 = codes(DeviceProfile.gestureChoicesForRecord("067C10", all.get(3), all));
         check(c6.equals(new HashSet<>(java.util.Arrays.asList(0, 28, 29))), "通话键可选功能集合");
         check("下一首".equals(DeviceProfile.gestureLabelForRecord("067C10", all.get(1), all)), "当前功能中文名称");
+
+        Set<Integer> r2 = codes(DeviceProfile.gestureChoicesForRecord("061C12",
+                new HeyMelodyProtocol.GestureRecord(1, 1, 2, 1), all));
+        check(r2.equals(new HashSet<>(java.util.Arrays.asList(0, 1, 3, 6))), "realme 双击可选功能集合");
+        Set<Integer> r3 = codes(DeviceProfile.gestureChoicesForRecord("061C12",
+                new HeyMelodyProtocol.GestureRecord(1, 1, 3, 5), all));
+        check(r3.equals(new HashSet<>(java.util.Arrays.asList(0, 3, 5, 6, 11, 12, 17))), "realme 三击可选功能集合");
+        Set<Integer> r4 = codes(DeviceProfile.gestureChoicesForRecord("061C12",
+                new HeyMelodyProtocol.GestureRecord(1, 1, 4, 8), all));
+        check(r4.equals(new HashSet<>(java.util.Arrays.asList(0, 3, 8, 17))), "realme 长按可选功能集合");
+        Set<Integer> rp = codes(DeviceProfile.gestureChoicesForRecord("", "realme Buds Air 5 Pro",
+                new HeyMelodyProtocol.GestureRecord(1, 1, 2, 1), all));
+        check(rp.equals(new HashSet<>(java.util.Arrays.asList(0, 1, 3, 6))), "PID 未回时 realme 触控使用 realme 功能集合");
+        Set<Integer> placeholder = codes(DeviceProfile.gestureChoicesForRecord("", "OPPO / realme 耳机",
+                new HeyMelodyProtocol.GestureRecord(1, 1, 2, 1), all));
+        check(placeholder.contains(8) && !placeholder.equals(rp), "占位名不套用 realme 触控功能集合");
+        Set<Integer> unknownRealmePid = codes(DeviceProfile.gestureChoicesForRecord("999999", "realme Buds Air 5 Pro",
+                new HeyMelodyProtocol.GestureRecord(1, 1, 2, 1), all));
+        check(unknownRealmePid.contains(8) && !unknownRealmePid.equals(rp), "未知非空 realme PID 触控回退通用候选");
         check("右耳".equals(DeviceProfile.gestureSideLabel(2)) && "超长按".equals(DeviceProfile.gestureActionLabel(1, 6))
                 && "通话键双击".equals(DeviceProfile.gestureActionLabel(6, 2)), "侧别/手势名称");
 
@@ -68,6 +106,7 @@ public final class DeviceProfileCheck {
         Set<Integer> generic = codes(DeviceProfile.gestureChoicesForRecord("ABCDEF", odd, all));
         check(generic.contains(99) && generic.contains(8), "未知型号回退选项并保留当前功能");
         check(DeviceProfile.knownModels().get("067C10").equals("OPPO Enco Air4 Pro"), "已知型号表");
+        check(DeviceProfile.knownModels().get("061C12").equals("realme Buds Air 5 Pro"), "已知型号表含 realme");
 
         System.out.println("ALL OK (" + passed + " checks)");
     }

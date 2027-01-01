@@ -149,7 +149,7 @@ final class SonoController {
     private boolean batteryLeftCharging = false;
     private boolean batteryRightCharging = false;
     private boolean batteryCaseCharging = false;
-    private int ancLevel = -1;          // OPPO 子档协议编号 4/5/6/7
+    private int ancLevel = -1;          // 应用内语义子档 4/5/6/7（发送/解析时按机型布局转换）
     private int hmSpatialMode = -1;     // 0x012A 读回的模式；-1 未知/不支持
     private boolean hmNotifyInitialized = false;
     private boolean hmReady = false;
@@ -620,22 +620,17 @@ final class SonoController {
         battery = mainBattery;
     }
 
+    private HeyMelodyProtocol.AncLayout hmAncLayoutLocked() {
+        return HeyMelodyProtocol.ancLayoutFor(hmProductId, deviceName);
+    }
+
     private void applyHmAncIndexLocked(int idx) {
         if (idx < 0) return;
-        if (idx == HeyMelodyProtocol.ANC_OFF || idx == HeyMelodyProtocol.ANC_OFF_ALT) {
-            listenMode = 0;
-            ancLevel = -1;
-        } else if (idx == HeyMelodyProtocol.ANC_TRANSPARENCY || idx == HeyMelodyProtocol.ANC_TRANSPARENCY_ALT) {
-            listenMode = 3;
-            ancLevel = -1;
-        } else if (idx == HeyMelodyProtocol.ANC_ON) {
-            listenMode = 1;
-            ancLevel = -1;
-        } else if (idx == HeyMelodyProtocol.ANC_DEEP || idx == HeyMelodyProtocol.ANC_MEDIUM
-                || idx == HeyMelodyProtocol.ANC_LIGHT || idx == HeyMelodyProtocol.ANC_SMART) {
-            listenMode = 1;
-            ancLevel = idx;
-        }
+        HeyMelodyProtocol.AncLayout layout = hmAncLayoutLocked();
+        int mode = layout.listenModeForIndex(idx);
+        if (mode < 0) return;
+        listenMode = mode;
+        ancLevel = mode == 1 ? layout.levelForIndex(idx) : -1;
         confirmedListenMode = listenMode;
         confirmedAncLevel = ancLevel;
     }
@@ -718,7 +713,8 @@ final class SonoController {
             family = resolvedFamily;
             deviceAddress = address;
             deviceName = (name != null && !name.isEmpty()) ? name
-                    : (resolvedFamily == FAMILY_HEYMELODY ? "OPPO 耳机" : "1MORE SonoFlow S");
+                    : (resolvedFamily == FAMILY_HEYMELODY
+                    ? HeyMelodyProtocol.FALLBACK_DEVICE_NAME : "1MORE SonoFlow S");
             displayName = deviceName;
             lastError = "";
             connectStage = "正在准备连接…";
@@ -998,25 +994,31 @@ final class SonoController {
         if (!requireConnected()) return;
         final boolean hm = isHmFamily();
         final int token;
+        final int hmIndex;
+        final int hmLevel;
         synchronized (lock) {
             if (hm) {
-                // 子档下点「降噪」仍要下发普通 ANC，以退出深度/智能等子档
-                if (listenMode == mode && ancLevel < 0) return;
-            } else if (listenMode == mode) {
-                return;
+                HeyMelodyProtocol.AncLayout layout = hmAncLayoutLocked();
+                hmIndex = layout.mainIndex(mode);
+                if (hmIndex < 0) return;
+                // 例如 realme 没有独立“普通 ANC”位，主「降噪」落在深度档；OPPO 主模式没有子档。
+                hmLevel = mode == 1 ? layout.levelForIndex(hmIndex) : -1;
+                if (listenMode == mode && ancLevel == hmLevel) return;
+            } else {
+                if (listenMode == mode) return;
+                hmIndex = -1;
+                hmLevel = -1;
             }
             token = ++listenSeq;
             listenMode = mode;
-            if (hm) ancLevel = -1;
+            if (hm) ancLevel = hmLevel;
             listenSyncPending = true;
         }
         // 先在界面立即响应，再等耳机确认；拒绝、超时或断开时回滚
         notifyState();
         Task t;
         if (hm) {
-            final int index = mode == 1 ? HeyMelodyProtocol.ANC_ON
-                    : (mode == 3 ? HeyMelodyProtocol.ANC_TRANSPARENCY : HeyMelodyProtocol.ANC_OFF);
-            t = makeWrite(HeyMelodyProtocol.CMD_SET_ANC, HeyMelodyProtocol.setAnc(index), "切换降噪模式",
+            t = makeWrite(HeyMelodyProtocol.CMD_SET_ANC, HeyMelodyProtocol.setAnc(hmIndex), "切换降噪模式",
                     HM_TIMEOUT_MS, new int[]{HeyMelodyProtocol.CMD_ANC});
         } else {
             t = makeWrite(OneMoreProtocol.CMD_SET_LISTEN_MODE, new byte[]{(byte) mode}, "切换降噪模式",
@@ -1028,10 +1030,10 @@ final class SonoController {
             synchronized (lock) {
                 // 即使已是旧 token，耳机确实执行了这次写，也要记为“最后确认值”，供后续失败回滚
                 confirmedListenMode = mode;
-                if (hm) confirmedAncLevel = -1;
+                if (hm) confirmedAncLevel = hmLevel;
                 if (token == listenSeq) {
                     listenMode = mode;
-                    if (hm) ancLevel = -1;
+                    if (hm) ancLevel = hmLevel;
                     listenSyncPending = false;
                     applied = true;
                 }
@@ -1167,7 +1169,7 @@ final class SonoController {
         return "降噪档位";
     }
 
-    /** OPPO：选择降噪子档（智能动态/深度/中度/轻度）。 */
+    /** HeyMelody 耳机：选择降噪子档（智能动态/深度/中度/轻度）。 */
     void setAncLevel(int level) {
         if (level != HeyMelodyProtocol.ANC_SMART && level != HeyMelodyProtocol.ANC_DEEP
                 && level != HeyMelodyProtocol.ANC_MEDIUM && level != HeyMelodyProtocol.ANC_LIGHT) {
@@ -1176,7 +1178,10 @@ final class SonoController {
         if (!requireConnected()) return;
         if (!isHmFamily()) return;
         final int token;
+        final int sendIndex;
         synchronized (lock) {
+            sendIndex = hmAncLayoutLocked().subIndex(level);
+            if (sendIndex < 0) return;
             if (listenMode == 1 && ancLevel == level) return;
             token = ++listenSeq;
             listenMode = 1;
@@ -1184,7 +1189,7 @@ final class SonoController {
             listenSyncPending = true;
         }
         notifyState();
-        Task t = makeWrite(HeyMelodyProtocol.CMD_SET_ANC, HeyMelodyProtocol.setAnc(level),
+        Task t = makeWrite(HeyMelodyProtocol.CMD_SET_ANC, HeyMelodyProtocol.setAnc(sendIndex),
                 "切换至" + ancLevelName(level), HM_TIMEOUT_MS, new int[]{HeyMelodyProtocol.CMD_ANC});
         t.coalesceKey = "anc";
         t.onAck = () -> {
@@ -1261,14 +1266,17 @@ final class SonoController {
             return;
         }
         boolean supported;
+        String qualityLabel;
         synchronized (lock) {
             supported = hasFeatureLocked(HeyMelodyProtocol.FEATURE_HIRES);
+            qualityLabel = HeyMelodyProtocol.isRealme(hmProductId, deviceName) ? "LDAC" : "Hi-Res 模式";
         }
         if (!supported) {
-            toast("当前耳机未报告 Hi-Res 高清音频开关");
+            toast("当前耳机未报告 " + qualityLabel + " 开关");
             return;
         }
-        setHmFeature(HeyMelodyProtocol.FEATURE_HIRES, on, on ? "开启 Hi-Res 模式" : "关闭 Hi-Res 模式");
+        setHmFeature(HeyMelodyProtocol.FEATURE_HIRES, on,
+                (on ? "开启 " : "关闭 ") + qualityLabel);
     }
 
     void setHiRes(boolean on) {
@@ -1583,7 +1591,9 @@ final class SonoController {
                 o.put("deviceName", deviceName);
                 boolean isHm = family == FAMILY_HEYMELODY;
                 o.put("platform", isHm ? "heymelody" : "onemore");
-                o.put("brand", isHm ? "OPPO" : "1MORE");
+                o.put("brand", isHm
+                        ? (HeyMelodyProtocol.isRealme(hmProductId, deviceName) ? "realme" : "OPPO")
+                        : "1MORE");
                 o.put("model", isHm ? (hmModel.isEmpty() ? HeyMelodyProtocol.guessModel(deviceName) : hmModel)
                         : "SonoFlow S");
                 o.put("ready", !isHm || hmReady);
@@ -1660,9 +1670,9 @@ final class SonoController {
                         it.put("fn", g.fn);
                         it.put("sideLabel", DeviceProfile.gestureSideLabel(g.deviceType));
                         it.put("actionLabel", DeviceProfile.gestureActionLabel(g.button, g.action));
-                        it.put("fnLabel", DeviceProfile.gestureLabelForRecord(hmProductId, g, snapshot));
+                        it.put("fnLabel", DeviceProfile.gestureLabelForRecord(hmProductId, deviceName, g, snapshot));
                         JSONArray choicesArr = new JSONArray();
-                        for (DeviceProfile.GestureChoice c : DeviceProfile.gestureChoicesForRecord(hmProductId, g, snapshot)) {
+                        for (DeviceProfile.GestureChoice c : DeviceProfile.gestureChoicesForRecord(hmProductId, deviceName, g, snapshot)) {
                             JSONObject cj = new JSONObject();
                             cj.put("fn", c.fn);
                             cj.put("label", c.label);
@@ -1681,10 +1691,11 @@ final class SonoController {
                     boolean spatialModes = hmSpatialMode >= 0;
                     boolean gameSupported = gameFeatureIdLocked() >= 0;
                     boolean dualSupported = hasFeatureLocked(HeyMelodyProtocol.FEATURE_DUAL);
-                    boolean gesturesSupported = DeviceProfile.supportsGestures(hmProductId) || !hmGestures.isEmpty();
+                    boolean gesturesSupported = DeviceProfile.supportsGestures(hmProductId, deviceName)
+                            || !hmGestures.isEmpty();
                     boolean personalNoiseSupported = hasFeatureLocked(HeyMelodyProtocol.FEATURE_PERSONAL_NOISE);
                     boolean wearSupported = hasFeatureLocked(HeyMelodyProtocol.FEATURE_WEAR_DETECTION);
-                    fp = DeviceProfile.heymelody(spatialSupported, spatialModes,
+                    fp = DeviceProfile.heymelody(hmProductId, deviceName, spatialSupported, spatialModes,
                             hasFeatureLocked(HeyMelodyProtocol.FEATURE_HIRES), gameSupported,
                             dualSupported, gesturesSupported, personalNoiseSupported, wearSupported);
                 } else {
@@ -2222,16 +2233,14 @@ final class SonoController {
                 break;
             }
             case HeyMelodyProtocol.CMD_ANC: {
-                int idx = HeyMelodyProtocol.decodeAncIndex(payload);
-                if (idx >= 0) {
-                    synchronized (lock) {
-                        // 乐观切换尚未被耳机确认时，忽略可能属于旧状态的读回
-                        if (!listenSyncPending) {
-                            int oldMode = listenMode;
-                            int oldLevel = ancLevel;
-                            applyHmAncIndexLocked(idx);
-                            notify = oldMode != listenMode || oldLevel != ancLevel;
-                        }
+                synchronized (lock) {
+                    int idx = HeyMelodyProtocol.decodeAncIndex(payload, hmAncLayoutLocked());
+                    // 乐观切换尚未被耳机确认时，忽略可能属于旧状态的读回
+                    if (idx >= 0 && !listenSyncPending) {
+                        int oldMode = listenMode;
+                        int oldLevel = ancLevel;
+                        applyHmAncIndexLocked(idx);
+                        notify = oldMode != listenMode || oldLevel != ancLevel;
                     }
                 }
                 break;
@@ -2397,14 +2406,19 @@ final class SonoController {
                         notify = true;
                     }
                 } else if (event == 0x03) {
-                    int idx = HeyMelodyProtocol.decodeAncPush(f.payload);
-                    if (idx >= 0) {
-                        synchronized (lock) {
-                            if (!listenSyncPending) {
-                                int oldMode = listenMode;
-                                int oldLevel = ancLevel;
-                                applyHmAncIndexLocked(idx);
-                                notify = oldMode != listenMode || oldLevel != ancLevel;
+                    boolean smartLevelPush = HeyMelodyProtocol.isSmartLevelPush(f.payload);
+                    synchronized (lock) {
+                        if (!listenSyncPending) {
+                            if (smartLevelPush && listenMode == 1 && ancLevel == HeyMelodyProtocol.ANC_SMART) {
+                                // 用户仍处于“智能动态”：忽略耳机上报的实时子档，避免界面跳到固定档
+                            } else {
+                                int idx = HeyMelodyProtocol.decodeAncPush(f.payload, hmAncLayoutLocked());
+                                if (idx >= 0) {
+                                    int oldMode = listenMode;
+                                    int oldLevel = ancLevel;
+                                    applyHmAncIndexLocked(idx);
+                                    notify = oldMode != listenMode || oldLevel != ancLevel;
+                                }
                             }
                         }
                     }
@@ -2588,13 +2602,13 @@ final class SonoController {
         IOException last = null;
         final boolean hm = isHmFamily();
         // 1MORE：直连通道 1 → 标准 SPP secure → insecure。
-        // OPPO（HeyMelody）：官方使用服务 UUID 0000079A… 走 SDP 建连；失败时回退到 X 系列实测通道 15 和标准 SPP。
+        // OPPO / realme（HeyMelody）：官方使用服务 UUID 0000079A… 走 SDP 建连；失败时回退到 X 系列实测通道 15 和标准 SPP。
         final String[] stageNames;
         final int maxAttempts;
         final long attemptTimeoutMs;
         if (hm) {
             stageNames = new String[]{
-                    "正在连接 OPPO 控制通道（1/4）",
+                    "正在连接耳机控制通道（1/4）",
                     "正在尝试备用 RFCOMM 通道 15（2/4）",
                     "正在尝试标准 SPP（3/4）",
                     "正在尝试备用 SPP（4/4）"
@@ -2783,7 +2797,7 @@ final class SonoController {
             pinnedManualAddress = "";
             boolean hm = family == FAMILY_HEYMELODY;
             lastError = message + (hm
-                    ? "。请确认耳机已开机、已配对；若手机装有 OPPO 欢律或系统自带的耳机控制页面，请先关闭（会占用耳机的蓝牙控制通道），并关闭其他手机的连接"
+                    ? "。请确认耳机已开机、已配对；若手机装有 OPPO 欢律 / realme Link 或系统自带的耳机控制页面，请先关闭（会占用耳机的蓝牙控制通道），并关闭其他手机的连接"
                     : "。请确认耳机已开机、已配对；若手机装有 1MORE 官方 App，请先强行停止或卸载（官方 App 会占用耳机的蓝牙控制通道），并关闭其他手机的连接");
             connectStage = "";
         }
@@ -2849,7 +2863,7 @@ final class SonoController {
                     boolean wasHm = family == FAMILY_HEYMELODY;
                     lastError = shortLived
                             ? (wasHm
-                                    ? "连接到耳机后立即被断开：耳机的蓝牙控制通道可能被其他 App 或设备占用，请关闭 OPPO 欢律 / 系统耳机控制页面后重试"
+                                    ? "连接到耳机后立即被断开：耳机的蓝牙控制通道可能被其他 App 或设备占用，请关闭 OPPO 欢律 / realme Link / 系统耳机控制页面后重试"
                                     : "连接到耳机后立即被断开：耳机的蓝牙控制通道可能被其他 App 或设备占用，请关闭其他设备上的 1MORE App 后重试")
                             : "连接已断开";
                     connectStage = "";
@@ -2900,7 +2914,7 @@ final class SonoController {
                 connectStage = "";
                 lastError = shortLived
                         ? (hm
-                                ? "连接到耳机后立即被断开：耳机的蓝牙控制通道可能被其他 App 或设备占用，请关闭 OPPO 欢律 / 系统耳机控制页面后重试"
+                                ? "连接到耳机后立即被断开：耳机的蓝牙控制通道可能被其他 App 或设备占用，请关闭 OPPO 欢律 / realme Link / 系统耳机控制页面后重试"
                                 : "连接到耳机后立即被断开：耳机的蓝牙控制通道可能被其他 App 或设备占用，请关闭其他设备上的 1MORE App 后重试")
                         : "连接已断开：" + e.getMessage();
             }

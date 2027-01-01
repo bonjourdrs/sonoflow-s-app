@@ -123,7 +123,7 @@
     else if (m === 3) base = '通透';
     if (m === 1 && state && state.ancLevel >= 0) {
       var lv = ancLevelName(state.ancLevel);
-      if (lv) base += ' · ' + lv;
+      if (lv) base = lv;
     }
     return base;
   }
@@ -267,7 +267,7 @@
     var heroSrc = s.heroImage || 'img/headphones.png';
     if (heroImg.getAttribute('src') !== heroSrc) heroImg.setAttribute('src', heroSrc);
     heroImg.alt = modelLabel();
-    heroImg.classList.toggle('oppo', heroSrc.indexOf('enco') >= 0);
+    heroImg.classList.toggle('oppo', heroSrc.indexOf('enco') >= 0 || heroSrc.indexOf('realme') >= 0);
 
     var batteryComponents = batteryFeature().style === 'components';
     $('battery-single').hidden = batteryComponents;
@@ -370,7 +370,7 @@
     $('row-guide-card').hidden = !featureOn('guide');
 
     var homeNote = $('home-build-note');
-    if (homeNote) homeNote.textContent = '本地直连，无需联网 · v' + (bridge('getVersion') || '1.5.1');
+    if (homeNote) homeNote.textContent = '本地直连，无需联网 · v' + (bridge('getVersion') || '1.6.0');
   }
 
   // ---------------- 设备页 ----------------
@@ -755,7 +755,7 @@
 
     var bn = $('build-note');
     if (bn) {
-      var ver = bridge('getVersion') || '1.5.1';
+      var ver = bridge('getVersion') || '1.6.0';
       bn.textContent = '耳机控制 v' + ver + ' · 本地直连，无需联网';
     }
 
